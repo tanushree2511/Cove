@@ -2,7 +2,7 @@
  * Floating Selection Bar — Appears when items are selected for batch actions.
  * Includes select-all, export, and delete with a confirmation step.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Download, Trash2, CheckSquare, X, AlertTriangle } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
@@ -24,6 +24,9 @@ export function SelectionBar() {
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // "Confirm?" belongs to the selection it was asked for
+  useEffect(() => setConfirmDelete(false), [selectedImages]);
 
   const count = selectedImages.size;
   if (count === 0) return null;
@@ -132,7 +135,7 @@ export function SelectionBar() {
         <div className="flex items-center gap-1">
           <button
             onClick={selectAllImages}
-            title="Select all photos"
+            title="Select everything shown here"
             className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
           >
             <CheckSquare size={13} />

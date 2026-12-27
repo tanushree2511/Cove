@@ -305,11 +305,15 @@ def _autotune(hw: HardwareInfo, cands: List[RuntimeConfig], model_path: str) -> 
     deadline = time.time() + float(os.getenv("COVE_BENCH_BUDGET_S", BENCH_BUDGET_S))
     samples: Dict[str, List[Dict]] = {c.name: [] for c in cands}
     errors: Dict[str, str] = {}
-    ordered = sorted(cands, key=lambda c: c.accelerator)          # CPU layouts first: they always work, accelerators may hang
-    over_budget = False
+    # Accelerators first: on a slow computer the CPU layouts can use up the whole time budget, and the GPU, never tried,
+    # would not be used at all. One that hangs only costs its own timeout.
+    ordered = sorted(cands, key=lambda c: not c.accelerator)
+    over_budget = gpu_works = False
     for _ in range(rounds):
         for cfg in ordered:
             if cfg.name in errors:
+                continue
+            if gpu_works and not cfg.accelerator:       # a working NVIDIA GPU is used in any case: don't make the user wait
                 continue
             if time.time() >= deadline and any(samples.values()):
                 over_budget = True
@@ -317,6 +321,8 @@ def _autotune(hw: HardwareInfo, cands: List[RuntimeConfig], model_path: str) -> 
             res = _bench_candidate(cfg, model_path)
             if "ips" in res:
                 samples[cfg.name].append(res)
+                if "CUDAExecutionProvider" in cfg.providers[:1]:
+                    gpu_works = True
             else:
                 errors[cfg.name] = res.get("error", "no result")
         if over_budget:
@@ -335,7 +341,7 @@ def _autotune(hw: HardwareInfo, cands: List[RuntimeConfig], model_path: str) -> 
             results.append(entry)
             measured.append((cfg, ips))
         else:
-            results.append({"name": cfg.name, "error": errors.get(cfg.name, "no result")})
+            results.append({"name": cfg.name, "error": errors.get(cfg.name, "not needed, the GPU works" if gpu_works else "no result")})
         if logger:
             logger.info("autotune %-22s %s", cfg.name, f"{results[-1]['ips']:.2f} img/s" if "ips" in results[-1] else f"skipped ({results[-1]['error']})")
     if not measured:

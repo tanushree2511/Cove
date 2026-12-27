@@ -62,6 +62,7 @@ export function GalleryView() {
   const setPersonFilter      = useAppStore((s) => s.setPersonFilter);
   const libraryFilter        = useAppStore((s) => s.libraryFilter);
   const setLibraryFilter     = useAppStore((s) => s.setLibraryFilter);
+  const setVisibleIds        = useAppStore((s) => s.setVisibleIds);
   const setUploadState         = useAppStore((s) => s.setUploadState);
   const setIndexingStatus      = useAppStore((s) => s.setIndexingStatus);
   const setVideoIndexingStatus = useAppStore((s) => s.setVideoIndexingStatus);
@@ -94,6 +95,8 @@ export function GalleryView() {
       return;
     }
 
+    let stale = false;            // another person was chosen before the answer came
+    setPersonPhotos(null);
     const isVideoPerson =
       selectedPersonFilter.sourceType === 'video' ||
       String(selectedPersonFilter.id).startsWith('video_');
@@ -101,6 +104,7 @@ export function GalleryView() {
     if (isVideoPerson) {
       fetchPersonVideos(selectedPersonFilter.sourceId || selectedPersonFilter.id)
         .then((paths) => {
+          if (stale) return;
           const set = new Set();
           paths.forEach((p) => {
             const norm = String(p).replace(/\\/g, '/');
@@ -112,12 +116,14 @@ export function GalleryView() {
           setPersonPhotos(set);
         })
         .catch((err) => {
+          if (stale) return;
           toast.error(`Failed to load videos for ${selectedPersonFilter.name}: ${err?.message}`);
           setPersonPhotos(null);
         });
     } else {
       fetchPersonPhotos(selectedPersonFilter.sourceId || selectedPersonFilter.id)
         .then((res) => {
+          if (stale) return;
           const set = new Set();
           (res.photos || []).forEach((p) => {
             const norm = String(p).replace(/\\/g, '/');
@@ -128,10 +134,12 @@ export function GalleryView() {
           setPersonPhotos(set);
         })
         .catch((err) => {
+          if (stale) return;
           toast.error(`Failed to load items for ${selectedPersonFilter.name}: ${err?.message}`);
           setPersonPhotos(null);
         });
     }
+    return () => { stale = true; };
   }, [selectedPersonFilter]);
 
   // Combine and filter photos + videos with guaranteed deduplication
@@ -170,6 +178,11 @@ export function GalleryView() {
 
     return list;
   }, [images, videos, libraryFilter, selectedPersonFilter, personPhotos]);
+
+  useEffect(() => {
+    setVisibleIds(combinedMedia.map((item) => item.id ?? item.path));
+  }, [combinedMedia, setVisibleIds]);
+  useEffect(() => () => setVisibleIds([]), [setVisibleIds]);
 
   // Group media by date, chunk into virtualizer rows
   const { rows, shownPhotos } = useMemo(() => {

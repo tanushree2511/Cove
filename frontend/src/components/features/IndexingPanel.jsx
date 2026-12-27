@@ -67,11 +67,10 @@ export function IndexingPanel() {
   const handleStartUnifiedIndexing = async () => {
     setTriggering(true);
     try {
-      await Promise.allSettled([
-        startIndexing(),
-        startVideoIndexing(),
-      ]);
-      toast.success('Started indexing library!');
+      const [photos, clips] = await Promise.allSettled([startIndexing(), startVideoIndexing()]);
+      const failed = [photos.status === 'rejected' && 'photos', clips.status === 'rejected' && 'videos'].filter(Boolean);
+      if (failed.length) toast.error(`Could not start indexing ${failed.join(' and ')}`);
+      else toast.success('Started indexing library!');
     } catch (err) {
       toast.error(`Failed to start indexing: ${err?.message}`);
     } finally {
@@ -257,7 +256,7 @@ export function IndexingPanel() {
           </div>
 
           <div className="space-y-2">
-            {VIDEO_STAGES.map((stage, i) => {
+            {VIDEO_STAGES.map((stage) => {
               const isProcessing = isVideoProcessing;
               return (
                 <div
@@ -271,7 +270,9 @@ export function IndexingPanel() {
                     <p className="font-medium text-foreground">{stage.label}</p>
                     <p className="text-[10px] text-muted-foreground truncate">{stage.desc}</p>
                   </div>
-                  <span className="text-[10px] text-success font-medium">Active</span>
+                  {(isProcessing || videos.length > 0) && (
+                    <span className="text-[10px] text-success font-medium">{isProcessing ? 'Active' : 'Done'}</span>
+                  )}
                 </div>
               );
             })}

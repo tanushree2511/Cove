@@ -182,7 +182,7 @@ export function CommandBar() {
   };
 
   return (
-    <div className="relative z-20 flex h-[72px] flex-shrink-0 items-center gap-4 border-b border-border/70 bg-background/60 px-7 backdrop-blur-md">
+    <div className="relative z-20 flex h-[72px] flex-shrink-0 items-center gap-2 border-b border-border/70 bg-background/60 px-3 sm:gap-4 sm:px-7 backdrop-blur-md">
       {/* Hidden native file input element */}
       <input
         ref={fileInputRef}
@@ -196,7 +196,7 @@ export function CommandBar() {
       {/* Search: the heart of the app - describe what you remember */}
       <motion.div
         className={`
-          relative flex max-w-[640px] flex-1 items-center gap-3 rounded-2xl px-4 py-2.5
+          relative flex min-w-0 max-w-[640px] flex-1 items-center gap-3 rounded-2xl px-4 py-2.5
           transition-all duration-200
           ${focused
             ? 'bg-card border border-primary/60'
@@ -221,7 +221,7 @@ export function CommandBar() {
           onBlur={() => setFocused(false)}
           placeholder="Search by describing it - “dog on the beach”"
           aria-label="Search photos"
-          className="flex-1 bg-transparent text-[15px] text-foreground outline-none placeholder:text-muted-foreground/70"
+          className="min-w-0 flex-1 bg-transparent text-[15px] text-foreground outline-none placeholder:text-muted-foreground/70"
         />
         {searchQuery.length > 0 && (
           <button
@@ -233,12 +233,12 @@ export function CommandBar() {
           </button>
         )}
         <kbd className="mono hidden h-6 flex-shrink-0 items-center rounded-md border border-border bg-muted/60 px-1.5 text-[10.5px] text-muted-foreground sm:inline-flex">
-          ⌘K
+          {/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}
         </kbd>
       </motion.div>
 
       {/* Status & actions */}
-      <div className="ml-auto flex items-center gap-2.5">
+      <div className="ml-auto flex flex-shrink-0 items-center gap-1.5 sm:gap-2.5">
         {indexingStatus.isIndexing && (
           <button
             onClick={() => setActiveView('indexing')}
@@ -257,7 +257,7 @@ export function CommandBar() {
 
         {/* Where the work runs */}
         <div
-          className="hidden items-center gap-2 rounded-full border border-border/70 bg-card/60 px-3 py-1.5 md:flex"
+          className="hidden items-center gap-2 rounded-full border border-border/70 bg-card/60 px-3 py-1.5 lg:flex"
           title={`${systemStats.totalImages.toLocaleString()} photos · ${systemStats.poolSize} workers · ${systemStats.gpuAvailable ? 'GPU accelerated' : 'CPU only'}`}
         >
           {systemStats.gpuAvailable
@@ -282,7 +282,7 @@ export function CommandBar() {
         <button
           onClick={handleImportClick}
           aria-label="Import photos"
-          className="flex items-center gap-2 rounded-full bg-primary px-5 py-2.5 text-[14px] font-semibold text-primary-foreground shadow-[0_8px_24px_-8px_hsl(var(--primary)/0.7)] transition-all hover:brightness-110 active:scale-[0.97]"
+          className="flex items-center gap-2 rounded-full bg-primary px-3 py-2.5 text-[14px] sm:px-5 font-semibold text-primary-foreground shadow-[0_8px_24px_-8px_hsl(var(--primary)/0.7)] transition-all hover:brightness-110 active:scale-[0.97]"
         >
           <Plus size={16} strokeWidth={2.6} />
           <span className="hidden sm:inline">Import</span>

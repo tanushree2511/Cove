@@ -74,6 +74,7 @@ export function PhotoModal() {
     setDeleting(true);
     try {
       await deleteImages([photo.path]);
+      useAppStore.getState().deleteSelectedMedia(new Set([photo.path]));      // also leaves search results
       toast.success('Photo deleted');
       closeMediaModal();
       fetchAllImages().then(setImages);
@@ -88,7 +89,10 @@ export function PhotoModal() {
   return (
     <AnimatePresence>
       {isPhotoModal && photo && (
-        <div
+        <motion.div
+          // while it fades out it must not catch clicks meant for the page below
+          initial={{ pointerEvents: 'auto' }}
+          exit={{ pointerEvents: 'none', transition: { duration: 0 } }}
           role="dialog"
           aria-modal="true"
           aria-label="Photo viewer"
@@ -249,7 +253,7 @@ export function PhotoModal() {
               </div>
             </div>
           </motion.div>
-        </div>
+        </motion.div>
       )}
     </AnimatePresence>
   );

@@ -151,9 +151,9 @@ try {
     Say 'Starting... (the first start benchmarks the GPU and can take a few minutes)'
     $web = Start-CoveService 'frontend' $node "node_modules\vite\bin\vite.js --host 127.0.0.1 --port $Port --strictPort" "$root\frontend"
     # cove-api goes first: it caches the hardware benchmark that video-api then reuses.
-    $api = Start-CoveService 'cove-api' $py '-m uvicorn api.server:app --host 127.0.0.1 --port 8000' "$root\cove"
+    $api = Start-CoveService 'cove-api' $py '..\cove\pipeline\keep_running.py cove-api -m uvicorn api.server:app --host 127.0.0.1 --port 8000' "$root\cove"
     $health = Wait-Service 'cove-api' $api 'http://127.0.0.1:8000/health' 360
-    $video = Start-CoveService 'video-api' $py '-m uvicorn api:app --host 127.0.0.1 --port 8001' "$root\videoModules"
+    $video = Start-CoveService 'video-api' $py '..\cove\pipeline\keep_running.py video-api -m uvicorn api:app --host 127.0.0.1 --port 8001' "$root\videoModules"
     Wait-Service 'video-api' $video 'http://127.0.0.1:8001/openapi.json' 120 | Out-Null
     Wait-Service 'frontend' $web "http://127.0.0.1:$Port/" 30 | Out-Null
 

@@ -32,6 +32,7 @@ from engines.safe_files import store_upload
 from config.face_clustering import clustering_config
 from engines.person_manager import PersonManager
 from engines.search_engine import SearchEngine, LEGACY_MODEL_ID, MULTI_VIEW_SUFFIX
+from engines.search_match import CANDIDATES, SCORE_RANGE, WEAK_RESULTS
 from engines.vector_storage import VectorStorage
 from config.vision_config import CONFIG, get_logger, setup_logging
 
@@ -261,14 +262,13 @@ if CONFIG.api_key:
         return await call_next(request)
 
 
-RELATIVE_CUTOFF = 0.88   # keep results scoring within 12% of the best match...
-MIN_RESULTS = 8          # ...but always return at least this many (when above the similarity floor)
+MIN_RESULTS = 8          # always return at least this many (when above the similarity floor)
 
 
 class SearchQuery(BaseModel):
     text: str
     limit: int = 40
-    threshold: float = 0.20
+    threshold: float = 0.15
 
 
 class ImageIndexRequest(BaseModel):
@@ -326,11 +326,14 @@ async def search_by_text(query: SearchQuery):
     if search_engine is None or search_storage is None:
         raise HTTPException(status_code=503, detail='Semantic search is not available')
 
+    problem = search_engine.why_unsearchable(query.text)
+    if problem in ('language', 'nonsense'):
+        return {'results': [], 'problem': problem}
     vector = search_engine.get_text_embedding(query.text)
     if vector is None:
         raise HTTPException(status_code=422, detail='Unable to encode query')
 
-    k_candidates = max(query.limit, 40)
+    k_candidates = max(query.limit, CANDIDATES)
     results = search_storage.search(vector, k=k_candidates)
     if not results:
         return {'results': []}
@@ -341,11 +344,21 @@ async def search_by_text(query: SearchQuery):
     if top_score < query.threshold:
         return {'results': []}
 
-    # Everything close to the best match, but always at least MIN_RESULTS alternatives when above the floor.
-    cutoff = max(query.threshold, top_score * RELATIVE_CUTOFF)
-    filtered_results = [r for i, r in enumerate(results)
-                        if r['score'] >= cutoff or (i < MIN_RESULTS and r['score'] >= query.threshold)][:query.limit]
-    return {'results': filtered_results}
+    results = [r for r in results if r['score'] >= query.threshold]
+    pictures = [v for r in results if isinstance(v := search_storage.get_vector_by_path(r['path']), np.ndarray)]
+    if len(pictures) == len(results):
+        pictures = np.stack(pictures)
+        pictures = pictures / (np.linalg.norm(pictures, axis=1, keepdims=True) + 1e-9)
+        for r, score in zip(results, search_engine.fair_scores(vector, pictures)):
+            r['score'] = float(score)
+        results.sort(key=lambda r: -r['score'])
+
+    # Everything close to the best match, but always at least MIN_RESULTS alternatives.
+    cutoff = results[0]['score'] - SCORE_RANGE
+    filtered_results = [r for i, r in enumerate(results) if r['score'] >= cutoff or i < MIN_RESULTS][:query.limit]
+    # "weak": not sure that any photo shows it; the page then says so and only the nearest few are worth showing
+    weak = len(pictures) > 0 and search_engine.is_weak(vector, pictures, len(search_storage.paths)) is True
+    return {'results': filtered_results[:WEAK_RESULTS] if weak else filtered_results, 'weak': weak}
 
 
 @app.post('/index/image')

@@ -15,10 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 from core.face_processor import process_and_link_faces, cluster_all_faces, remove_duplicate_faces
 from engines.image_io import read_image, write_image
 from engines.safe_files import store_upload
-from core.embedder import generate_video_embedding, encode_text, encode_images_batch, encode_query
+from engines.search_match import WEAK_RESULTS
+from core.embedder import generate_video_embedding, encode_text, encode_images_batch, encode_query, fair_scores, is_weak_match, why_unsearchable
 from core.vector_store import add_vector, search_vector
 from core.classifier import classify_video
-from core.transcode import ensure_playable, has_picture, is_browser_playable, transcode_to_mp4
+from core.transcode import ensure_playable, has_picture, is_browser_playable, same_pictures, transcode_to_mp4
 from core.database import init_db, add_video, update_video_vectors, get_video_by_index, DB_PATH, link_face_to_person, same_file_rows, get_meta, set_meta
 
 from fastapi.middleware.cors import CORSMiddleware
@@ -342,6 +343,13 @@ def _import_video(source, filename):
             raise ValueError("the file is empty")
         if not has_picture(temp):
             raise ValueError("the file is damaged or has no picture")
+        # Videos converted before fingerprints were kept: the stored copy has the same name and shows the same pictures
+        stem, ext = os.path.splitext(os.path.basename(filename.replace("\\", "/")))
+        name = stem + ".mp4"
+        stored = os.path.join(UPLOAD_DIR, name)
+        if os.path.exists(stored) and not is_browser_playable(temp, ext) and same_pictures(temp, stored):
+            set_meta(f"source:{digest}", _import_record(name))
+            raise _AlreadyImported(name)
 
     try:
         # Thumbnails and converted copies are named after the file, so the name must be unique without its extension too
@@ -620,8 +628,9 @@ async def clear_jobs():
     return {"message": "Cleared"}
 
 POOL_TAU = 0.02          # temperature of the log-mean-exp pooling over frame similarities
-MIN_SEARCH_SCORE = 0.20  # below this similarity nothing plausibly matches the query
-RELATIVE_CUTOFF = 0.88   # also keep every result scoring within 12% of the best one
+MIN_SEARCH_SCORE = 0.15  # only the hopeless ones; above it, doubtful results are marked as "weak"
+SCORE_RANGE = 0.04       # also keep every result scoring this close to the best one
+MAX_RESULTS = 40
 MIN_RESULTS = 8          # ...but always show at least this many (when above the minimum score)
 _vector_cache = {"key": None, "entries": []}
 
@@ -659,18 +668,22 @@ async def search(query: str, threshold: float = MIN_SEARCH_SCORE):
     q_clean = query.strip().lower()
     if not q_clean:
         return {"results": []}
+    problem = why_unsearchable(q_clean)
+    if problem:
+        return {"results": [], "problem": problem}
 
     q_emb = encode_query(q_clean)
 
     entries = _load_video_vectors()
     candidates = []
     seen_vids = set()
+    frames = {}
 
     for v_id, v_path, v_label, mat in entries:
         # Frame-level scoring: a smooth maximum over the video's frames, so a clip matches if *any*
         # part of it shows the query (mean-pooling washes out short events). On MSR-VTT this raised
         # Recall@1 from 60% to 72% on the 50-video gallery.
-        sims = mat @ q_emb
+        sims = fair_scores(q_emb, mat)
         raw_score = float(POOL_TAU * np.log(np.mean(np.exp((sims - sims.max()) / POOL_TAU))) + sims.max())
         if v_id in seen_vids:
             continue
@@ -679,6 +692,7 @@ async def search(query: str, threshold: float = MIN_SEARCH_SCORE):
         # No label-word score boost: auto-generated labels are often wrong or vague, and boosting on them
         # pushed wrong clips above correctly-scored ones (Recall@1 52% with the boost vs 66% without).
         candidates.append({"id": v_id, "path": v_path, "label": v_label, "score": raw_score})
+        frames[v_id] = mat
 
     if not candidates:
         return {"results": []}
@@ -691,10 +705,13 @@ async def search(query: str, threshold: float = MIN_SEARCH_SCORE):
         return {"results": []}
 
     # Keep everything close to the best match, but always show at least the MIN_RESULTS best as alternatives.
-    cutoff = max(threshold, top_score * RELATIVE_CUTOFF)
+    cutoff = max(threshold, top_score - SCORE_RANGE)      # tuned on 100 labelled clips
     results = [c for i, c in enumerate(candidates)
                if c['score'] >= cutoff or (i < MIN_RESULTS and c['score'] >= threshold)]
-    return {"results": results}
+    # "weak": not sure that any video shows it; the page then says so and only the nearest few are worth showing
+    best = np.concatenate([frames[c['id']] for c in candidates[:MIN_RESULTS]])
+    weak = is_weak_match(q_emb, best, sum(len(m) for m in frames.values()))
+    return {"results": results[:WEAK_RESULTS if weak else MAX_RESULTS], "weak": weak}
 
 @app.get("/hardware")
 async def hardware_info():

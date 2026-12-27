@@ -41,6 +41,7 @@ cove/models/*.pt
 cove/models/*.pth
 *.onnx
 *.npy
+!cove/engines/search_phrases.npy
 *.npz
 *.pkl
 

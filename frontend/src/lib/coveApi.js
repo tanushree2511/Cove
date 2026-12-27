@@ -4,6 +4,7 @@
  * backend on 127.0.0.1:8000), so no
  * base-URL env var or CORS setup is needed.
  */
+import { localDate } from '@/lib/localDate';
 const isTauri = typeof window !== 'undefined' && Boolean(
   window.__TAURI__ ||
   window.__TAURI_INTERNALS__ ||
@@ -21,7 +22,7 @@ function mediaUrl(path) {
 
 function mtimeToDate(mtime) {
   if (!mtime) return undefined;
-  return new Date(mtime * 1000).toISOString().split('T')[0];
+  return localDate(new Date(mtime * 1000));
 }
 
 function mapImage(img) {
@@ -106,9 +107,10 @@ export async function renamePerson(personId, newName) {
   return res.json();
 }
 
-/** Perform semantic search using CLIP embeddings */
-export async function searchImages(query, limit = 40, threshold = 0.20) {
-  if (!query?.trim()) return [];
+/** Perform semantic search using CLIP embeddings -> { items, weak, problem }.
+ *  weak: Cove is not sure that these show it; problem: 'nonsense' | 'language' - it cannot be searched for */
+export async function searchImages(query, limit = 40, threshold = 0.15) {
+  if (!query?.trim()) return { items: [] };
   const res = await fetch(`${BASE}/search/text`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -116,7 +118,7 @@ export async function searchImages(query, limit = 40, threshold = 0.20) {
   });
   if (!res.ok) throw new Error('Search failed');
   const data = await res.json();
-  return data.results.map((r) => ({
+  const items = data.results.map((r) => ({
     id: r.path,
     path: r.path,
     src: mediaUrl(r.path),
@@ -125,6 +127,7 @@ export async function searchImages(query, limit = 40, threshold = 0.20) {
     score: r.score,
     similarity: r.score,
   }));
+  return { items, weak: !!data.weak, problem: data.problem };
 }
 
 /** Get current indexing job status */
@@ -146,6 +149,7 @@ export async function getIndexingStatus() {
 /** Trigger a full indexing run (scan -> detect -> embed -> cluster) */
 export async function startIndexing() {
   const res = await fetch(`${BASE}/index/start`, { method: 'POST' });
+  if (!res.ok) throw new Error('Failed to start photo indexing');
   return res.json();
 }
 
@@ -167,7 +171,6 @@ export async function uploadImages(fileList, onProgress) {
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
 
   const BATCH_SIZE = 50; // Keep batches under Starlette max_files limit
-  let processedFiles = 0;
   let loadedBytesSoFar = 0;
   let totalSaved = [];
   const totalRejected = [];
@@ -215,7 +218,6 @@ export async function uploadImages(fileList, onProgress) {
             // fallback
           }
           loadedBytesSoFar += chunkBytes;
-          processedFiles += chunk.length;
           resolve();
         } else {
           reject(new Error(`Upload failed (${xhr.status}): ${xhr.responseText || 'Server error'}`));

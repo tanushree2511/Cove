@@ -65,6 +65,15 @@ before = len(queued)
 again = upload(avi, "1.avi").json()
 assert again["video_id"] == videos()["1.mp4"]["id"] and len(queued) == before and "1 (2).mp4" not in videos()
 
+# also when it was converted before fingerprints were kept; a different video of the same name is still imported
+import sqlite3
+with sqlite3.connect(api.DB_PATH) as db:
+    db.execute("DELETE FROM meta WHERE key LIKE 'source:%'")
+assert upload(avi, "1.avi").json()["message"] == "Already in the library" and "1 (2).mp4" not in videos()
+other = make("other.avi", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1", "-c:v", "mjpeg")
+assert upload(other, "1.avi").json()["message"] == "Success" and "1 (2).mp4" in videos()
+client.post("/videos/delete", json={"video_ids": [], "paths": ["1 (2).mp4"]})
+
 # deleting removes exactly that video, with its cover and sound, and nothing outside the library
 outside = os.path.join(work, "clip.mp4")
 client.post("/videos/delete", json={"video_ids": [], "paths": ["1.mp4", outside]})

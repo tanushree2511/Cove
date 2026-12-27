@@ -88,6 +88,7 @@ def freeze(key: str, triple: str) -> str:
         cmd += ["--paths", p]
     for pkg in COLLECT_ALL:
         cmd += ["--collect-all", pkg]
+    cmd += ["--add-data", os.path.join(COVE, "engines", "search_phrases.npy") + os.pathsep + "engines"]
     for mod in HIDDEN_IMPORTS:
         cmd += ["--hidden-import", mod]
     for mod in EXCLUDES:

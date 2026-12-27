@@ -59,10 +59,10 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      // Ctrl/Cmd + A → select all items in library
+      // Ctrl/Cmd + A → select everything the page shows
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         const state = useAppStore.getState();
-        if (state.activeView === 'library' && !state.activeMediaModal) {
+        if (['library', 'search'].includes(state.activeView) && !state.activeMediaModal) {
           e.preventDefault();
           state.selectAllImages();
           return;

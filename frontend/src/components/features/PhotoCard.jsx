@@ -28,7 +28,7 @@ export const PhotoCard = memo(function PhotoCard({ image, isSelected, onSelect, 
 
   const handleClick = useCallback(
     (e) => {
-      if (e.shiftKey) {
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
         onSelect(image.id, true);
       } else {
         openMediaModal(isVideo ? 'video' : 'photo', image, siblings);

@@ -13,6 +13,8 @@ import sys
 import tempfile
 from typing import Optional
 
+import numpy as np
+
 logger = logging.getLogger(__name__)
 
 PLAYABLE_CONTAINERS = ('.mp4', '.m4v', '.webm')
@@ -70,8 +72,8 @@ def _audio_ok(info: dict) -> bool:
     return info['audio'] is None or info['audio'] in PLAYABLE_AUDIO_CODECS
 
 
-def is_browser_playable(path: str) -> bool:
-    if not path.lower().endswith(PLAYABLE_CONTAINERS):
+def is_browser_playable(path: str, extension: Optional[str] = None) -> bool:
+    if not (extension or path).lower().endswith(PLAYABLE_CONTAINERS):
         return False
     info = probe(path)
     return _video_ok(info) and _audio_ok(info)
@@ -91,6 +93,38 @@ def has_picture(path: str) -> bool:
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning('Could not check %s: %s', path, exc)
         return False
+
+
+def same_pictures(first: str, second: str) -> bool:
+    """True if both files show the same video, even when one is a re-encoded copy of the other: equally long, and
+    every compared picture (4 a second, the first 30 seconds) nearly identical."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return False
+
+    def read(path):
+        text = subprocess.run([exe, '-hide_banner', '-i', path], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              errors='ignore', creationflags=_NO_WINDOW, timeout=60).stderr
+        length = re.search(r'Duration: (\d+):(\d+):([\d.]+)', text)
+        if not length:
+            return None, b''
+        raw = subprocess.run([exe, '-v', 'error', '-i', path, '-map', '0:V:0', '-t', '30',
+                              '-vf', 'fps=4,scale=32:32:flags=area,format=gray', '-f', 'rawvideo', '-'],
+                             stdin=subprocess.DEVNULL, capture_output=True, creationflags=_NO_WINDOW, timeout=60).stdout
+        return int(length[1]) * 3600 + int(length[2]) * 60 + float(length[3]), raw
+
+    try:
+        (length_a, a), (length_b, b) = read(first), read(second)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning('Could not compare %s with %s: %s', first, second, exc)
+        return False
+    if length_a is None or length_b is None or abs(length_a - length_b) > 0.3 or abs(len(a) - len(b)) > 1024:
+        return False
+    size = min(len(a), len(b)) // 1024 * 1024
+    if not size:
+        return False
+    a, b = (np.frombuffer(x[:size], np.uint8).reshape(-1, 1024).astype(np.float32) for x in (a, b))
+    return float(np.abs(a - b).mean(axis=1).max()) < 6
 
 
 _X264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23']

@@ -6,8 +6,15 @@ import { motion } from 'framer-motion';
 import { useAppStore } from '@/store/useAppStore';
 import { Images, Users, Zap, HardDrive, Folder, RefreshCw, Sun, Moon } from 'lucide-react';
 import { toast } from 'sonner';
-import { getSystemStats } from '@/lib/coveApi';
+import { getSystemStats as getPhotoStats } from '@/lib/coveApi';
+import { fetchAllVideoPersons } from '@/lib/videoApi';
 import { CoveMark } from '@/components/CoveMark';
+
+// The People page lists people from photos and from videos, so both are counted here too
+async function getSystemStats() {
+  const [stats, inVideos] = await Promise.all([getPhotoStats(), fetchAllVideoPersons().catch(() => [])]);
+  return { ...stats, totalPeople: stats.totalPeople + inVideos.length };
+}
 
 function Section({ id, title, children }) {
   return (

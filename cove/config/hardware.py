@@ -329,7 +329,9 @@ def detect_hardware(ort_providers: Optional[List[str]] = None) -> HardwareInfo:
 
     usable = logical
     try:
-        usable = min(usable, len(os.sched_getaffinity(0)))
+        # Windows has no sched_getaffinity
+        allowed = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else psutil.Process().cpu_affinity()
+        usable = min(usable, len(allowed) or usable)
     except Exception:
         pass
     quota = _cgroup_cpu_limit()

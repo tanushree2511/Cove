@@ -57,6 +57,18 @@ def get_model_id():
     return _get_engine().model_id
 
 
+def why_unsearchable(text):
+    return _get_engine().why_unsearchable(text)
+
+
+def fair_scores(query_vector, pictures):
+    return _get_engine().fair_scores(query_vector, pictures)
+
+
+def is_weak_match(query_vector, pictures, total):
+    return _get_engine().is_weak(query_vector, pictures, total)
+
+
 def encode_query(text):
     """
     Text embedding used for free-text *video search*.

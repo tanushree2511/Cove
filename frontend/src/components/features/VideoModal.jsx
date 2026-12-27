@@ -2,7 +2,7 @@
  * Video Player Modal — plays the selected video from the video backend,
  * with metadata sidebar and audio-extraction shortcut.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, Download, Film, Calendar, Tag, Music, Loader2, Trash2, AlertCircle } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
@@ -18,9 +18,12 @@ export function VideoModal() {
 
   const [extracting, setExtracting] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [audioUrl, setAudioUrl] = useState(null);
+  const playerRef = useRef(null);
 
   useEffect(() => {
     setVideoError(false);
+    setAudioUrl(null);
   }, [video?.id, video?.src]);
 
   useEffect(() => {
@@ -42,9 +45,11 @@ export function VideoModal() {
   const handleExtractAudio = async () => {
     setExtracting(true);
     try {
-      const audioUrl = await extractAudio(video.path);
-      const audio = new Audio(audioUrl);
-      audio.play();
+      const url = await extractAudio(video.path);
+      // The video may have been closed or changed while its sound was being extracted
+      if (useAppStore.getState().activeMediaModal?.item?.id !== video.id) return;
+      playerRef.current?.pause();
+      setAudioUrl(url);
       toast.success('Audio extracted — playing now');
     } catch (err) {
       toast.error(err.message || 'No audio track found');
@@ -56,7 +61,10 @@ export function VideoModal() {
   return (
     <AnimatePresence>
       {isVideoModal && video && (
-        <div
+        <motion.div
+          // while it fades out it must not catch clicks meant for the page below
+          initial={{ pointerEvents: 'auto' }}
+          exit={{ pointerEvents: 'none', transition: { duration: 0 } }}
           role="dialog"
           aria-modal="true"
           aria-label="Video player"
@@ -90,6 +98,7 @@ export function VideoModal() {
               ) : (
                 <video
                   key={video.id}
+                  ref={playerRef}
                   src={video.src}
                   controls
                   autoPlay
@@ -162,6 +171,8 @@ export function VideoModal() {
                     Extract Audio
                   </button>
 
+                  {audioUrl && <audio src={audioUrl} controls autoPlay aria-label="Extracted audio" className="w-full" />}
+
                   <button
                     onClick={async () => {
                       if (!window.confirm(`Are you sure you want to delete "${video.title}"?`)) return;
@@ -185,7 +196,7 @@ export function VideoModal() {
               </div>
             </div>
           </motion.div>
-        </div>
+        </motion.div>
       )}
     </AnimatePresence>
   );

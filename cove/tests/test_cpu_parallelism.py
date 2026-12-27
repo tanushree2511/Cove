@@ -441,12 +441,12 @@ def test_registry_failure_returns_an_empty_list_not_an_exception(monkeypatch):
 
 
 # ------------------------------------------------------------------ never crash: bounded benchmark, replicas, small machines
-def test_cpu_candidates_are_benchmarked_before_accelerators(monkeypatch):
+def test_accelerators_are_benchmarked_before_cpu_candidates(monkeypatch):
     hw = gpu_machine(["NVIDIA GeForce RTX 4070"], ["CPUExecutionProvider", "CUDAExecutionProvider"], system="Linux", machine="x86_64")
     order = []
     monkeypatch.setattr(runtime, "_bench_candidate", lambda cfg, m: order.append(cfg.name) or {"ips": 5.0})
     runtime._autotune(hw, candidate_configs(hw), "m")
-    assert order.index("cpu-4t") < order.index("nvidia-cuda")
+    assert order[0] == "nvidia-cuda"        # CPU first used up the time budget on slow computers: the GPU was never tried
 
 
 def test_the_benchmark_has_a_wall_clock_budget(monkeypatch):

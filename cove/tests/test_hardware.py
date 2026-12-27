@@ -155,6 +155,18 @@ def test_autotune_prefers_gpu_when_it_is_actually_faster(monkeypatch):
     assert rt._autotune(hw, candidate_configs(hw), "m").config.name == "nvidia-cuda"
 
 
+def test_slow_cpu_cannot_use_up_the_time_before_the_gpu_is_tried(monkeypatch):
+    hw = machine(["NVIDIA GeForce RTX 3050"], [CPU, "CUDAExecutionProvider"])
+    tried = []
+    monkeypatch.setenv("COVE_BENCH_BUDGET_S", "0")                      # out of time after the first result
+    monkeypatch.setattr(rt, "_bench_candidate", lambda cfg, path: tried.append(cfg.name) or {"ips": 1.0})
+    assert rt._autotune(hw, candidate_configs(hw), "m").config.name == "nvidia-cuda"
+    monkeypatch.delenv("COVE_BENCH_BUDGET_S")
+    tried.clear()
+    rt._autotune(hw, candidate_configs(hw), "m")
+    assert set(tried) == {"nvidia-cuda"}                                # and the slow CPU tests are left out
+
+
 def test_autotune_all_failed_falls_back_to_heuristic(monkeypatch):
     hw = machine()
     monkeypatch.setattr(rt, "_bench_candidate", lambda cfg, path: {"error": "boom"})

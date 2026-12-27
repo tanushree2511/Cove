@@ -21,6 +21,8 @@ const SUGGESTIONS = [
   'a quiet street at night',
 ];
 
+const UNSURE_RESULTS = 12;        // photos and videos together, when nothing matches clearly
+
 export function SearchView() {
   const searchQuery      = useAppStore((s) => s.searchQuery);
   const setSearchQuery   = useAppStore((s) => s.setSearchQuery);
@@ -29,10 +31,12 @@ export function SearchView() {
   const selectedImages       = useAppStore((s) => s.selectedImages);
   const selectImage          = useAppStore((s) => s.selectImage);
   const toggleImageSelection = useAppStore((s) => s.toggleImageSelection);
+  const setVisibleIds        = useAppStore((s) => s.setVisibleIds);
 
   const unreachable = useAppStore((s) => s.unreachable);
   const [filter, setFilter] = useState('all'); // 'all' | 'photos' | 'videos'
   const [loading, setLoading] = useState(false);
+  const [verdict, setVerdict] = useState({ weak: false, problem: undefined });
   const timerRef = useRef(null);
 
   useEffect(() => {
@@ -43,28 +47,38 @@ export function SearchView() {
     }
 
     setLoading(true);
+    let stale = false;              // a newer search has started: its results must not be overwritten
 
     // Debounce: clear previous timer before setting a new one
     clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       Promise.all([
-        searchImages(searchQuery).catch(() => []),
-        searchVideos(searchQuery).catch(() => []),
+        searchImages(searchQuery).catch(() => ({ items: [] })),
+        searchVideos(searchQuery).catch(() => ({ items: [] })),
       ])
-        .then(([images, videos]) => {
-          const taggedImages = (images || []).map((img) => ({ ...img, type: 'photo', mediaType: 'photo' }));
-          const taggedVideos = (videos || []).map((vid) => ({ ...vid, type: 'video', mediaType: 'video' }));
+        .then(([photos, clips]) => {
+          if (stale) return;
+          // Weak matches are only worth showing if there is nothing better
+          const found = [photos, clips].filter((answer) => answer.items.length > 0);
+          const good = found.some((answer) => !answer.weak);
+          const itemsOf = (answer) => (good && answer.weak ? [] : answer.items);
+          setVerdict({ weak: found.length > 0 && !good, problem: photos.problem || clips.problem });
+          const taggedImages = itemsOf(photos).map((img) => ({ ...img, type: 'photo', mediaType: 'photo' }));
+          const taggedVideos = itemsOf(clips).map((vid) => ({ ...vid, type: 'video', mediaType: 'video' }));
           const combined = [...taggedImages, ...taggedVideos].sort(
             (a, b) => (b.similarity ?? b.score ?? 0) - (a.similarity ?? a.score ?? 0)
           );
-          setSearchResults(combined);
+          setSearchResults(good ? combined : combined.slice(0, UNSURE_RESULTS));
         })
         .finally(() => {
-          setLoading(false);
+          if (!stale) setLoading(false);
         });
     }, 300);
 
-    return () => clearTimeout(timerRef.current);
+    return () => {
+      stale = true;
+      clearTimeout(timerRef.current);
+    };
   }, [searchQuery, setSearchResults, unreachable.photos, unreachable.videos]);          // again when a service is back
 
   const handleSelect = useCallback(
@@ -96,6 +110,11 @@ export function SearchView() {
   }, [searchResults, filter]);
 
   const shownPhotos = useMemo(() => filteredResults.filter((item) => item.type !== 'video'), [filteredResults]);
+
+  useEffect(() => {
+    setVisibleIds(filteredResults.map((item) => item.id ?? item.path));
+  }, [filteredResults, setVisibleIds]);
+  useEffect(() => () => setVisibleIds([]), [setVisibleIds]);
 
   const hasResults = searchResults.length > 0;
   const hasQuery   = searchQuery.trim().length > 0;
@@ -195,7 +214,11 @@ export function SearchView() {
             </div>
             <h2 className="font-display text-[26px] font-semibold text-foreground">Nothing matches that yet</h2>
             <p className="mt-2 max-w-sm text-[14px] leading-relaxed text-muted-foreground">
-              No media found for &ldquo;{searchQuery}&rdquo;. Try describing objects, scenery, activities or colours.
+              {verdict.problem === 'language'
+                ? 'Search understands English only. Try describing it in English.'
+                : verdict.problem === 'nonsense'
+                  ? <>&ldquo;{searchQuery}&rdquo; doesn&rsquo;t look like words. Check the spelling, or describe what you remember.</>
+                  : <>No media found for &ldquo;{searchQuery}&rdquo;. Try describing objects, scenery, activities or colours.</>}
             </p>
             <button
               onClick={clearSearch}
@@ -221,10 +244,11 @@ export function SearchView() {
             <div className="flex flex-wrap items-end justify-between gap-4 pb-5 pt-7">
               <div>
                 <h1 className="font-display text-[30px] font-semibold leading-none text-foreground">
-                  {searchResults.length} result{searchResults.length !== 1 ? 's' : ''}
+                  {verdict.weak ? 'Possible matches' : `${searchResults.length} result${searchResults.length !== 1 ? 's' : ''}`}
                 </h1>
                 <p className="mt-2 text-[14px] text-muted-foreground">
                   for <span className="font-display italic text-foreground/80">&ldquo;{searchQuery}&rdquo;</span>
+                  {verdict.weak && '. Cove is less sure about these.'}
                 </p>
               </div>
 

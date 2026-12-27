@@ -10,6 +10,7 @@ from config.vision_config import CONFIG, VisionConfig, get_logger
 from config.hardware import cpu_config
 from config.runtime import create_session, create_sessions, quality_of
 from engines.image_io import read_image
+from engines.search_match import MatchJudge, why_unsearchable
 
 logger = get_logger(__name__)
 
@@ -116,6 +117,7 @@ class SearchEngine:
             self.tokenizer = Tokenizer.from_file(tokenizer_path)
             self.tokenizer.enable_padding(length=77)
             self.tokenizer.enable_truncation(max_length=77)
+            self.judge = MatchJudge(self.get_text_embedding)
         except Exception as exc:
             logger.exception("Failed to load CLIP models: %s", exc)
             raise
@@ -282,6 +284,21 @@ class SearchEngine:
         embedding = next((out for out in outputs if out.shape[-1] == 512), outputs[0]).flatten()
         norm = np.linalg.norm(embedding)
         return embedding / (norm + 1e-6)
+
+    def why_unsearchable(self, query: str) -> Optional[str]:
+        return why_unsearchable(query, self.tokenizer)
+
+    def fair_scores(self, query_vector, pictures) -> np.ndarray:
+        """Similarity of each picture to the query, comparable between pictures."""
+        if self.model_id == LEGACY_MODEL_ID:
+            return np.asarray(pictures, dtype="float32") @ np.asarray(query_vector, dtype="float32").ravel()
+        return self.judge.fair_scores(query_vector, pictures)
+
+    def is_weak(self, query_vector, pictures, total: int) -> bool:
+        """Nothing in `pictures` clearly shows the query. The bar was measured for the current model only."""
+        if self.model_id == LEGACY_MODEL_ID or len(pictures) == 0:
+            return False
+        return self.judge.is_weak(query_vector, pictures, total)
 
     def get_text_embedding(self, query: str) -> Optional[np.ndarray]:
         """

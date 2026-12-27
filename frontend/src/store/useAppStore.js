@@ -12,6 +12,7 @@ export const useAppStore = create((set, get) => ({
   searchQuery: '',
   sidebarCollapsed: false,
   selectedImages: new Set(),
+  visibleIds: [],
   activeView: 'library',
   activeMediaModal: null, // { type: 'photo' | 'video', item: Object, list?: Object[] } | null
   selectedPersonFilter: null, // { id: string, name: string } | null
@@ -97,42 +98,22 @@ export const useAppStore = create((set, get) => ({
     }
     set({ selectedImages: selected });
   },
-  selectRange: (startId, endId) => {
-    const { images, videos, libraryFilter } = get();
-    let allItems = [];
-    if (libraryFilter === 'photos') allItems = images;
-    else if (libraryFilter === 'videos') allItems = videos;
-    else allItems = [...images, ...videos];
-
-    const startIdx = allItems.findIndex((item) => (item.id ?? item.path) === startId);
-    const endIdx = allItems.findIndex((item) => (item.id ?? item.path) === endId);
-    if (startIdx === -1 || endIdx === -1) return;
-    const [lo, hi] = [Math.min(startIdx, endIdx), Math.max(startIdx, endIdx)];
-    const selected = new Set(allItems.slice(lo, hi + 1).map((item) => item.id ?? item.path));
-    set({ selectedImages: selected });
-  },
-  selectAllImages: () => {
-    const { images, videos, libraryFilter } = get();
-    let allItems = [];
-    if (libraryFilter === 'photos') allItems = images;
-    else if (libraryFilter === 'videos') allItems = videos;
-    else allItems = [...images, ...videos];
-
-    set({ selectedImages: new Set(allItems.map((item) => item.id ?? item.path)) });
-  },
+  // The ids of the items the current page shows. Only those can be selected: deleting must never touch hidden items.
+  setVisibleIds: (visibleIds) =>
+    set((s) => {
+      if (s.selectedImages.size === 0) return { visibleIds };
+      const visible = new Set(visibleIds);
+      const kept = [...s.selectedImages].filter((id) => visible.has(id));
+      return kept.length === s.selectedImages.size ? { visibleIds } : { visibleIds, selectedImages: new Set(kept) };
+    }),
+  selectAllImages: () => set({ selectedImages: new Set(get().visibleIds) }),
   clearSelection: () => set({ selectedImages: new Set() }),
 
   setLibraryFilter: (filter) => set({ libraryFilter: filter }),
 
-  deleteSelectedImages: () => {
-    const { images, selectedImages } = get();
-    const remaining = images.filter((img) => !selectedImages.has(img.id));
-    set({ images: remaining, selectedImages: new Set() });
-  },
-
   removeVideoById: (id) => {
-    const { videos } = get();
-    set({ videos: videos.filter((v) => v.id !== id && v.path !== id) });
+    const stays = (v) => v.id !== id && v.path !== id;
+    set((s) => ({ videos: s.videos.filter(stays), searchResults: s.searchResults.filter(stays) }));
   },
 
   deleteSelectedMedia: (deletedImageIds = new Set(), deletedVideoIds = new Set()) => {
@@ -142,7 +123,9 @@ export const useAppStore = create((set, get) => ({
     const nextSelected = new Set(selectedImages);
     deletedImageIds.forEach((id) => nextSelected.delete(id));
     deletedVideoIds.forEach((id) => nextSelected.delete(id));
-    set({ images: remainingImages, videos: remainingVideos, selectedImages: nextSelected });
+    const searchResults = get().searchResults.filter((item) =>
+      ![deletedImageIds, deletedVideoIds].some((ids) => ids.has(item.id) || ids.has(item.path)));
+    set({ images: remainingImages, videos: remainingVideos, searchResults, selectedImages: nextSelected });
   },
 
   // --- Media Lightbox Modal ---
@@ -151,11 +134,14 @@ export const useAppStore = create((set, get) => ({
   closeMediaModal: () => set({ activeMediaModal: null }),
 
   // --- Person Filter ---
-  setPersonFilter: (person) => set({ selectedPersonFilter: person, activeView: 'library' }),
+  // A person opens with both their photos and videos, whichever tab was used last
+  setPersonFilter: (person) =>
+    set({ selectedPersonFilter: person, activeView: 'library', ...(person ? { libraryFilter: 'all' } : {}) }),
 
   // --- Theme Management ---
   setTheme: (theme) => {
     set({ theme });
+    try { localStorage.setItem('cove-theme', theme); } catch { /* storage is blocked: just not remembered */ }
     if (theme === 'light') {
       document.documentElement.classList.add('light-theme', 'light');
       document.documentElement.classList.remove('dark');
@@ -182,3 +168,8 @@ export const useAppStore = create((set, get) => ({
   setSystemStats: (partialStats) =>
     set((s) => ({ systemStats: { ...s.systemStats, ...partialStats } })),
 }));
+
+// The theme chosen last time
+try {
+  if (localStorage.getItem('cove-theme') === 'light') useAppStore.getState().setTheme('light');
+} catch { /* storage is blocked */ }

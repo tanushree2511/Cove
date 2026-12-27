@@ -3,6 +3,7 @@
  * (videoModules/api.py). Reached via the nginx (or Vite dev) reverse proxy
  * at /api/video, so no base-URL env var or CORS setup is needed.
  */
+import { localDate } from '@/lib/localDate';
 const isTauri = typeof window !== 'undefined' && Boolean(
   window.__TAURI__ ||
   window.__TAURI_INTERNALS__ ||
@@ -44,7 +45,7 @@ function mapVideo(v) {
     title: filename,
     label: v.label,
     tags: v.label ? v.label.split(',').map((s) => s.trim()).filter(Boolean) : [],
-    date: v.created_at ? v.created_at.split(' ')[0] : 'Recent',
+    date: v.created_at ? localDate(new Date(`${v.created_at.replace(' ', 'T')}Z`)) : 'Recent',
     score: v.score ?? v.similarity,
     similarity: v.score ?? v.similarity,
   };
@@ -187,15 +188,15 @@ export async function renameVideoPerson(personId, newName) {
   return res.json();
 }
 
-/** Perform semantic search over indexed videos */
-export async function searchVideos(query, threshold = 0.20) {
-  if (!query?.trim()) return [];
+/** Perform semantic search over indexed videos -> { items, weak, problem }, as searchImages */
+export async function searchVideos(query, threshold = 0.15) {
+  if (!query?.trim()) return { items: [] };
   const res = await fetch(`${BASE}/search?query=${encodeURIComponent(query)}&threshold=${threshold}`, {
     method: 'POST'
   });
   if (!res.ok) throw new Error('Search failed');
   const data = await res.json();
-  return (data.results || []).map(mapVideo);
+  return { items: (data.results || []).map(mapVideo), weak: !!data.weak, problem: data.problem };
 }
 
 /** Extract the audio track for a video, returns a playable URL */
