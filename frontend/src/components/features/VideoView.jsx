@@ -16,9 +16,23 @@ const TOP_TAGS = 14;   // how many tag chips are shown before "More tags"
  * not yet built natively here: bulk folder import, face clustering/identities,
  * and label correction. Link out to it rather than silently dropping them.
  */
+const advancedToolsUrl = () => `${window.location.protocol}//${window.location.hostname}:8502`;
+
 function openAdvancedTools() {
-  const url = `${window.location.protocol}//${window.location.hostname}:8502`;
-  window.open(url, '_blank', 'noopener,noreferrer');
+  window.open(advancedToolsUrl(), '_blank', 'noopener,noreferrer');
+}
+
+/** That UI is optional (Docker starts it, the native launcher doesn't), so its button is shown only while it runs. */
+function useAdvancedToolsAvailable() {
+  const [available, setAvailable] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(advancedToolsUrl(), { mode: 'no-cors', signal: controller.signal })
+      .then(() => setAvailable(true))
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+  return available;
 }
 
 /** "Hammer Throw, Soccer Juggling" -> ["hammer throw", "soccer juggling"] (a video can carry several AI tags) */
@@ -34,6 +48,7 @@ export function VideoView() {
   const openMediaModal = useAppStore((s) => s.openMediaModal);
   const setUploadState = useAppStore((s) => s.setUploadState);
 
+  const advancedToolsAvailable = useAdvancedToolsAvailable();
   const [filter, setFilter] = useState('all');
   const [showAllTags, setShowAllTags] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -153,7 +168,7 @@ export function VideoView() {
             </p>
           </div>
           <div className="flex items-center gap-2.5">
-            <button
+            {advancedToolsAvailable && <button
               onClick={openAdvancedTools}
               aria-label="Open advanced tools (bulk import, identities, label correction — opens in new tab)"
               title="Bulk import, identities, and label correction"
@@ -161,7 +176,7 @@ export function VideoView() {
             >
               <ExternalLink size={14} />
               Advanced Tools
-            </button>
+            </button>}
             <button
               onClick={handleImport}
               disabled={importing}

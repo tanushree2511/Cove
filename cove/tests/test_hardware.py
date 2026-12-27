@@ -286,3 +286,29 @@ def test_observed_throughput_adapts_when_the_machine_slows_down():
     for _ in range(20):
         p.observe_throughput(8, 8 / 2.0)                    # thermal throttling
     assert p.images_per_second < 2.2 and p.frames_for_video(600) < 5 + 1
+
+
+@pytest.mark.parametrize("accelerated, ips, vram, expected", [
+    (True, 140, 6144, "high"),        # RTX 3050 laptop
+    (True, 140, None, "high"),        # Apple Silicon: shared memory
+    (True, 140, 2048, "medium"),      # fast enough, but too little memory
+    (True, 30, 4096, "medium"),       # entry-level GPU
+    (True, None, 6144, "medium"),     # not measured yet
+    (False, 18, None, "low"),
+    (False, 55, None, "medium"),      # big desktop CPU
+    (False, None, None, "low"),
+])
+def test_quality_level_follows_the_hardware(accelerated, ips, vram, expected, monkeypatch):
+    from types import SimpleNamespace
+    from config.runtime import RuntimeProfile
+    monkeypatch.delenv("COVE_QUALITY", raising=False)
+    gpus = [SimpleNamespace(vram_mb=vram, integrated=False)] if accelerated else []
+    profile = RuntimeProfile(SimpleNamespace(name="x", accelerator=accelerated), SimpleNamespace(gpus=gpus), "benchmark",
+                             [] if ips is None else [{"name": "x", "ips": ips}])
+    assert profile.quality == expected
+    profile.observe_throughput(100, 100)          # slow right now (battery, heat): the level must stay the same
+    profile.observe_throughput(100, 100)
+    profile.observe_throughput(100, 100)
+    assert profile.quality == expected
+    monkeypatch.setenv("COVE_QUALITY", "low")
+    assert profile.quality == "low"

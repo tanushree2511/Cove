@@ -7,7 +7,7 @@ import { motion } from 'framer-motion';
 import { Sparkles, Plus, Cpu, Zap, Sun, Moon, X } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
 import { toast } from 'sonner';
-import { fetchAllImages, uploadImages } from '@/lib/coveApi';
+import { fetchAllImages, describeImport, uploadImages } from '@/lib/coveApi';
 import { fetchVideos, uploadVideos } from '@/lib/videoApi';
 
 export function CommandBar() {
@@ -79,6 +79,7 @@ export function CommandBar() {
       error: null,
     });
 
+    let rejected = [];
     try {
       if (photoFiles.length > 0) {
         const uploadRes = await uploadImages(photoFiles, (info) => {
@@ -89,6 +90,7 @@ export function CommandBar() {
             fileName: info.fileName,
           });
         });
+        rejected = uploadRes?.rejected || [];
         if (uploadRes?.indexing_started || (uploadRes?.saved && uploadRes.saved.length > 0)) {
           setIndexingStatus({
             isIndexing: true,
@@ -125,7 +127,9 @@ export function CommandBar() {
         progress: 100,
       });
 
-      toast.success(`Imported ${files.length} item${files.length !== 1 ? 's' : ''}`);
+      const outcome = describeImport(files.length, rejected);
+      if (outcome.ok) toast.success(outcome.message);
+      else toast.warning(outcome.message);
       fetchAllImages().then(setImages);
       fetchVideos().then(setVideos);
     } catch (err) {
@@ -147,7 +151,7 @@ export function CommandBar() {
             {
               description: 'Photos & Videos',
               accept: {
-                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp'],
+                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.heic', '.heif'],
                 'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
               },
             },
@@ -180,7 +184,7 @@ export function CommandBar() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,video/*"
+        accept="image/*,video/*,.heic,.heif"
         className="hidden"
         onChange={handleFileInputChange}
       />

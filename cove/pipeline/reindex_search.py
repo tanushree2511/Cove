@@ -2,7 +2,6 @@ import os
 import numpy as np
 import json
 import time
-import concurrent.futures
 from tqdm import tqdm
 import sys
 import os
@@ -48,35 +47,20 @@ def main():
     clip_vectors = []
     valid_paths = []
     
-    print("   Starting multi-threaded indexing for max GPU usage...")
-    
-    # Helper function for parallel execution
-    def process_image(path):
-        try:
-            # This handles file read + preprocessing + GPU inference
-            # The GPU inference is thread-safe in ONNXRuntime
-            emb = searcher.get_image_embedding(path)
-            if emb is not None:
-                return (path, emb)
-        except Exception:
-            pass
-        return None
+    print(f"   Embedding in batches of {searcher.batch_size}...")
 
-    # Use more workers because CLIP preprocessing (loading/resizing) is CPU bound
-    # and we want to keep the GPU queue full.
-    max_workers = CONFIG.effective_workers
-    
-    # Using ThreadPoolExecutor
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Submit all tasks
-        futures = {executor.submit(process_image, p): p for p in paths}
-        
-        # Process as they complete
-        for future in tqdm(concurrent.futures.as_completed(futures), total=len(paths), unit="img"):
-            result = future.result()
-            if result:
-                valid_paths.append(result[0])
-                clip_vectors.append(result[1])
+    # Batched inference: the engine decodes images in parallel while the GPU works on the previous batch.
+    chunk = max(8, searcher.batch_size * 8)
+    with tqdm(total=len(paths), unit="img") as progress:
+        for start in range(0, len(paths), chunk):
+            part = paths[start:start + chunk]
+            # Stored paths are relative to the user data folder (absolute ones are left unchanged by join).
+            embeddings = searcher.get_photo_embeddings([os.path.join(CONFIG.user_data_dir, p) for p in part])
+            for path, emb in zip(part, embeddings):
+                if emb is not None:
+                    valid_paths.append(path)
+                    clip_vectors.append(emb)
+            progress.update(len(part))
 
     print(f"\n✅ Re-indexing Complete! ({len(clip_vectors)} valid images)")
     
@@ -87,7 +71,7 @@ def main():
         search_storage.save()
         print(f"💾 Saved semantic search index to '{CONFIG.search_index_path}'.")
     
-    print("🚀 Semantic Search is now ready. Restart Streamlit to test.")
+    print("🚀 Semantic Search is now ready. Restart the API to load it.")
 
 if __name__ == "__main__":
     main()

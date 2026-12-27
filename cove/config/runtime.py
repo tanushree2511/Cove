@@ -120,6 +120,18 @@ def limit_face_model_threads(face_app, profile: Optional["RuntimeProfile"] = Non
 # --------------------------------------------------------------------------------------------------------------------
 # Profile
 # --------------------------------------------------------------------------------------------------------------------
+HIGH_QUALITY_IPS = 60.0           # CLIP images/s in the start-up benchmark (an RTX 3050 laptop GPU: 140)
+FAST_CPU_IPS = 40.0               # a CPU this fast can do more than the minimum
+MIN_VRAM_MB = 3900                # "4 GB" cards report slightly less than 4096
+
+
+def quality_of(config) -> str:
+    """The quality level for a VisionConfig, also when hardware detection failed."""
+    profile = getattr(config, "runtime_profile", None)
+    level = getattr(profile, "quality", None)
+    return level if isinstance(level, str) else ("high" if getattr(config, "use_gpu", False) else "low")
+
+
 @dataclass
 class RuntimeProfile:
     config: RuntimeConfig
@@ -149,6 +161,29 @@ class RuntimeProfile:
         if hw.ram_gb:                                   # every replica holds its own copy of the face models: low-RAM machines get fewer
             n = 1 if hw.ram_gb < 4 else min(n, 2) if hw.ram_gb < 6 else n
         return max(1, n)
+
+    @property
+    def vram_mb(self) -> Optional[int]:
+        """Memory of the largest separate GPU; None when unknown (e.g. Apple Silicon shares the main memory)."""
+        return max([g.vram_mb or 0 for g in self.hardware.gpus if not g.integrated] or [0]) or None
+
+    @property
+    def low_vram(self) -> bool:
+        return self.accelerated and self.vram_mb is not None and self.vram_mb < MIN_VRAM_MB
+
+    @property
+    def quality(self) -> str:
+        """How much work per photo this machine can afford: "high", "medium" or "low" (COVE_QUALITY overrides it).
+
+        Decided from the start-up benchmark, not from live throughput: it must not change from one start to the next,
+        because the search index depends on it."""
+        forced = os.getenv("COVE_QUALITY", "auto").strip().lower()
+        if forced in ("high", "medium", "low"):
+            return forced
+        speed = next((float(r["ips"]) for r in self.results if r.get("name") == self.config.name and "ips" in r), None)
+        if self.accelerated:
+            return "high" if speed is not None and speed >= HIGH_QUALITY_IPS and not self.low_vram else "medium"
+        return "medium" if speed is not None and speed >= FAST_CPU_IPS else "low"
 
     @property
     def face_threads(self) -> int:
@@ -206,7 +241,7 @@ class RuntimeProfile:
                    else str(self.config.intra_threads))
         return (f"hardware: {hw.cpu_name or hw.machine} | {hw.physical_cores}C/{hw.logical_cores}T "
                 f"(usable {hw.usable_cores}) | {hw.ram_gb:.1f} GB RAM | GPU: {gpus} || runtime: {self.config.name} "
-                f"[{self.source}] threads={threads} batch={self.clip_batch_size}")
+                f"[{self.source}] threads={threads} batch={self.clip_batch_size} quality={self.quality}")
 
 
 _profile: Optional[RuntimeProfile] = None

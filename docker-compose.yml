@@ -46,6 +46,10 @@ services:
       - "8001"
     ports:
       - "8001:8001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
     environment:
       # The app keeps its DB/uploads/thumbnails under COVE_USER_DATA. It must point at the directory the
       # volumes below are mounted in; otherwise (default ~/.config/Cove) every video, label and

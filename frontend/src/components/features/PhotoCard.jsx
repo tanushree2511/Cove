@@ -7,7 +7,7 @@ import { useAppStore } from '@/store/useAppStore';
  * One tile of the library grid: a photo or a video. Rounded, lifts and gets a coral ring on hover; videos carry a glass
  * play badge and their first AI label.
  */
-export const PhotoCard = memo(function PhotoCard({ image, isSelected, onSelect }) {
+export const PhotoCard = memo(function PhotoCard({ image, isSelected, onSelect, siblings }) {
   const [loaded, setLoaded] = useState(false);
   const [imgError, setImgError] = useState(false);
   const videoRef = useRef(null);
@@ -31,10 +31,10 @@ export const PhotoCard = memo(function PhotoCard({ image, isSelected, onSelect }
       if (e.shiftKey) {
         onSelect(image.id, true);
       } else {
-        openMediaModal(isVideo ? 'video' : 'photo', image);
+        openMediaModal(isVideo ? 'video' : 'photo', image, siblings);
       }
     },
-    [image, isVideo, onSelect, openMediaModal]
+    [image, isVideo, onSelect, openMediaModal, siblings]
   );
 
   const handleCheckboxClick = useCallback(
@@ -49,10 +49,10 @@ export const PhotoCard = memo(function PhotoCard({ image, isSelected, onSelect }
     (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        openMediaModal(isVideo ? 'video' : 'photo', image);
+        openMediaModal(isVideo ? 'video' : 'photo', image, siblings);
       }
     },
-    [image, isVideo, openMediaModal]
+    [image, isVideo, openMediaModal, siblings]
   );
 
   const handleMouseEnter = () => {

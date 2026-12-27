@@ -58,26 +58,40 @@ info "User data   : $COVE_USER_DATA"
 # Worker counts (CPU threads, model replicas, batch sizes) are sized automatically from the detected hardware.
 # Override with COVE_AI_WORKERS / COVE_ORT_THREADS / COVE_BATCH_SIZE if you need to.
 
-# ── 5. Kill stale processes on required ports ─────────────────
-kill_port() {
-    local port="$1"
-    local pids
-    # lsof works on both Linux and macOS
-    if command -v lsof &>/dev/null; then
-        pids=$(lsof -ti tcp:"$port" 2>/dev/null || true)
+# ── 5. Stop an earlier Cove (other programs are never touched) ─
+is_cove() {   # a Cove service that runs from this folder?
+    local cwd
+    ps -o args= -p "$1" 2>/dev/null | grep -Eq 'uvicorn|vite|npm' || return 1
+    if [[ -e "/proc/$1/cwd" ]]; then
+        cwd=$(readlink "/proc/$1/cwd" || true)
     else
-        pids=$(fuser "$port/tcp" 2>/dev/null | awk '{print $NF}' || true)
+        cwd=$(lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)
     fi
-    if [[ -n "$pids" ]]; then
-        warn "Port $port in use — killing PID(s): $pids"
-        echo "$pids" | xargs kill -9 2>/dev/null || true
-        sleep 0.3
-    fi
+    [[ "$cwd/" == "$SCRIPT_DIR/"* ]]
 }
 
-kill_port 8000
-kill_port 8001
-kill_port 8080
+free_port() {
+    local port="$1" pids pid
+    if command -v lsof &>/dev/null; then      # Linux and macOS
+        pids=$(lsof -ti tcp:"$port" -sTCP:LISTEN 2>/dev/null || true)
+    else
+        pids=$(fuser "$port/tcp" 2>/dev/null || true)
+    fi
+    for pid in $pids; do
+        if is_cove "$pid"; then
+            warn "Stopping an earlier Cove service on port $port (PID $pid)"
+            kill -9 "$pid" 2>/dev/null || true
+            sleep 0.3
+        else
+            warn "Port $port is used by another program (PID $pid). Close it and start Cove again."
+            exit 1
+        fi
+    done
+}
+
+free_port 8000
+free_port 8001
+free_port 8080
 
 # ── Log directory ─────────────────────────────────────────────
 LOG_DIR="$SCRIPT_DIR/.logs"

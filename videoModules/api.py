@@ -13,6 +13,8 @@ import numpy as np
 from core.video_processor import extract_frames, video_duration, pick_evenly
 from concurrent.futures import ThreadPoolExecutor
 from core.face_processor import process_and_link_faces, cluster_all_faces, remove_duplicate_faces
+from engines.image_io import read_image, write_image
+from engines.safe_files import store_upload
 from core.embedder import generate_video_embedding, encode_text, encode_images_batch, encode_query
 from core.vector_store import add_vector, search_vector
 from core.classifier import classify_video
@@ -85,7 +87,7 @@ def process_single_video(file_path):
         vid_thumb_name = f"{os.path.splitext(os.path.basename(file_path))[0]}.jpg"
         vid_thumb_path = os.path.join(VID_THUMB_DIR, vid_thumb_name)
         if not os.path.exists(vid_thumb_path):
-            cv2.imwrite(vid_thumb_path, frames[0])
+            write_image(vid_thumb_path, frames[0])
     except Exception as e:
         logger.warning(f"Failed to write video thumbnail: {e}")
 
@@ -294,9 +296,9 @@ app.mount("/audio", StaticFiles(directory=AUDIO_DIR), name="audio")
 
 @app.post("/index-video")
 async def index_video(file: UploadFile = File(...), batch_total: Optional[int] = Form(None)):
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    # Thumbnails and converted copies are named after the file, so the name must be unique without its extension too
+    name = await run_in_threadpool(store_upload, file.file, UPLOAD_DIR, file.filename, unique_stem=True)
+    file_path = os.path.join(UPLOAD_DIR, name)
     # Browsers can't play AVI/Xvid, HEVC, MKV...: store an H.264 MP4 instead (no-op for files that already play)
     file_path = await run_in_threadpool(ensure_playable, file_path)
     # Register video immediately so it is playable in the Library right away
@@ -975,7 +977,7 @@ async def remove_blurred_faces():
                 should_delete = True
                 reason = "file missing on disk"
             else:
-                img = cv2.imread(full_path)
+                img = read_image(full_path)
                 if img is None:
                     should_delete = True
                     reason = "corrupt image file"

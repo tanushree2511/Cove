@@ -1,18 +1,19 @@
 import os
 
-import cv2
 import numpy as np
+import filecmp
 import json
 import re
-import shutil
 import threading
 import time
 import concurrent.futures
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import List
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -23,10 +24,14 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from engines.ai_engine import AIEnginePool
-from engines.stable_cluster import StableIncrementalClusterer
+from engines.face_quality import usable_faces
+from engines.image_io import HEIC_EXTENSIONS, heic_to_jpeg, read_image
+from engines import person_names
+from engines.photo_grouping import group_faces
+from engines.safe_files import store_upload
 from config.face_clustering import clustering_config
 from engines.person_manager import PersonManager
-from engines.search_engine import SearchEngine, LEGACY_MODEL_ID
+from engines.search_engine import SearchEngine, LEGACY_MODEL_ID, MULTI_VIEW_SUFFIX
 from engines.vector_storage import VectorStorage
 from config.vision_config import CONFIG, get_logger, setup_logging
 
@@ -70,7 +75,7 @@ def _ensure_search_index_matches_model() -> bool:
     if search_engine is None or search_storage is None:
         return False
 
-    current = getattr(search_engine, 'model_id', None)
+    current = getattr(search_engine, 'photo_model_id', None) or getattr(search_engine, 'model_id', None)
     if not isinstance(current, str):  # not a real engine (e.g. mocked in tests) -> never touch stored data
         return False
 
@@ -81,6 +86,10 @@ def _ensure_search_index_matches_model() -> bool:
             stored = f.read().strip()
     elif search_storage.paths:
         stored = LEGACY_MODEL_ID
+
+    # The multi-view index of a GPU also works without one (e.g. after a driver problem), so it isn't thrown away.
+    if stored == f'{current}{MULTI_VIEW_SUFFIX}':
+        return False
 
     if stored is None or stored == current:
         with open(marker, 'w') as f:
@@ -94,6 +103,72 @@ def _ensure_search_index_matches_model() -> bool:
     search_storage = VectorStorage(index_path=CONFIG.search_index_path, vector_path=CONFIG.vector_path)
     with open(marker, 'w') as f:
         f.write(current)
+    return True
+
+
+# Raise when faces are found or stored differently, so that existing libraries are scanned again once.
+# 1: largest face of each photo only; 2: everyone; 3: two detection sizes, sideways and upside-down photos.
+FACE_INDEX_VERSION = "3"
+SCANNING = " (scanning)"       # added to the recorded version until the whole library was scanned
+
+
+def _face_version_file() -> str:
+    return f"{CONFIG.faiss_index_path}.version"
+
+
+def _pending_names_file() -> str:
+    return f"{CONFIG.faiss_index_path}.names.json"
+
+
+def _write_face_index_version(scanning=False):
+    with open(_face_version_file(), 'w') as f:
+        f.write(FACE_INDEX_VERSION + (SCANNING if scanning else ''))
+
+
+def _read_face_index_version() -> str:
+    try:
+        with open(_face_version_file()) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _named_people(people: PersonManager) -> dict:
+    """Everyone the user named, including names set aside before a rescan (with any rename made since)."""
+    named = person_names.collect(people.people, storage)
+    for person_id, kept in person_names.load(_pending_names_file()).items():
+        named[person_id] = {**kept, 'name': named.get(person_id, kept)['name']}
+    return named
+
+
+def _reset_outdated_face_index() -> bool:
+    """Discard a face index made by an older version, so that every photo is scanned again. The names given to people
+    are set aside first. An interrupted scan continues where it was last saved. Returns True when
+    a scan is needed."""
+    global storage
+    if ai_pool is None or not isinstance(getattr(storage, 'paths', None), list):    # not loaded (or mocked in tests)
+        return False
+    version = _read_face_index_version()
+    if version == FACE_INDEX_VERSION:
+        return False
+    if version == FACE_INDEX_VERSION + SCANNING:
+        logger.info('Continuing the interrupted library scan')
+        return True
+    if not storage.paths and not _count_library_photos():
+        _write_face_index_version()
+        return False
+
+    logger.warning('Face index is from an older version: scanning the library again')
+    named = _named_people(PersonManager())
+    if named:
+        person_names.save(_pending_names_file(), named)
+    base = CONFIG.faiss_index_path
+    for stale in (base, f"{base}.paths", f"{base}.confident.npy", f"{base}.labels.npy", CONFIG.embeddings_file):
+        if os.path.exists(stale):
+            os.remove(stale)
+    storage = VectorStorage(index_path=base, vector_path=CONFIG.embeddings_file)
+    _save_no_face_cache({})      # an existing, empty cache: a missing one would be seeded with every photo
+    _write_face_index_version(scanning=True)
     return True
 
 
@@ -138,10 +213,19 @@ async def lifespan(app: FastAPI):
 
         # A different CLIP model invalidates every stored embedding -> rebuild the semantic index
         try:
-            if _ensure_search_index_matches_model():
-                _start_background_reindex('CLIP model changed - rebuilding the search index…')
+            rebuild_search = _ensure_search_index_matches_model()
         except Exception as exc:
             logger.warning('Search index model check failed: %s', exc)
+            rebuild_search = False
+
+        try:
+            rescan_faces = _reset_outdated_face_index()
+        except Exception as exc:
+            logger.warning('Face index check failed: %s', exc)
+            rescan_faces = False
+
+        if rebuild_search or rescan_faces:      # one job does both; it must start after both indexes were reset
+            _start_background_reindex('Updating your library for improved recognition…')
     else:
         logger.warning('Skipping model load per configuration')
 
@@ -226,6 +310,7 @@ async def hardware_info():
     return {
         'available': True,
         'summary': profile.describe(),
+        'quality': profile.quality,
         'source': profile.source,
         'hardware': profile.hardware.to_dict(),
         'runtime': profile.config.to_dict(),
@@ -273,7 +358,7 @@ async def index_image(request: ImageIndexRequest):
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail='File not found')
 
-    img = cv2.imread(file_path)
+    img = read_image(file_path)
     if img is None:
         raise HTTPException(status_code=400, detail='Invalid image file')
 
@@ -283,9 +368,11 @@ async def index_image(request: ImageIndexRequest):
     if not faces:
         return {'status': 'ignored', 'reason': 'no_faces_found'}
 
-    faces.sort(key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]), reverse=True)
-    vector = np.array([faces[0].embedding], dtype='float32')
-    storage.add(vector, [file_path])
+    found = usable_faces(faces, CONFIG.face_model)
+    if not found:
+        return {'status': 'ignored', 'reason': 'no_recognisable_faces'}
+    storage.add(np.array([f.embedding for f in found], dtype='float32'), [file_path] * len(found),
+                confident=[f.confident for f in found])
     storage.save()
 
     return {'status': 'indexed', 'path': file_path}
@@ -396,13 +483,18 @@ def _rebuild_storage_without(existing: VectorStorage, index_path: str, vector_pa
         survivor_paths = [existing.paths[i] for i in keep]
         survivor_vectors = existing.vector_matrix[keep]   # one fancy-index copy instead of a per-row Python loop
 
-    for path in (index_path, f'{index_path}.paths', vector_path):
+    for path in (index_path, f'{index_path}.paths', f'{index_path}.confident.npy', f'{index_path}.labels.npy', vector_path):
         if os.path.exists(path):
             os.remove(path)
 
     rebuilt = VectorStorage(index_path=index_path, vector_path=vector_path)
     if survivor_vectors is not None and len(survivor_vectors):
-        rebuilt.add(np.ascontiguousarray(survivor_vectors, dtype='float32'), survivor_paths)
+        flags = getattr(existing, 'confident', None)
+        rebuilt.add(np.ascontiguousarray(survivor_vectors, dtype='float32'), survivor_paths,
+                    confident=None if flags is None else flags[keep])
+        groups = getattr(existing, 'labels', None)
+        if groups is not None:
+            rebuilt.labels = groups[keep]
     rebuilt.save()
     return rebuilt
 
@@ -442,7 +534,7 @@ async def delete_images(request: DeleteImagesRequest):
     return {'deleted': deleted, 'count': len(deleted)}
 
 
-_DUP_NAME_PATTERN = re.compile(r"^(.*)_\d{10,14}(\.[^.]+)$")   # timestamped duplicates, e.g. name_1787487347990.jpg
+_DUP_NAME_PATTERN = re.compile(r"^(.*)_\d{10,14}(\.[^.]+)$")   # possible re-upload, e.g. name_1787487347990.jpg
 
 
 def _reconcile_storage_with_disk() -> bool:
@@ -454,31 +546,26 @@ def _reconcile_storage_with_disk() -> bool:
     if not os.path.isdir(TEST_IMAGES_DIR):
         os.makedirs(TEST_IMAGES_DIR, exist_ok=True)
 
-    # 0. Deduplicate timestamped files on disk (e.g. name_1787487347990.jpg)
+    # 0. Remove re-uploaded copies (name_1787487347990.jpg next to name.jpg). Phones and apps use the same naming for
+    #    unrelated photos (FB_IMG_1700000000000.jpg), so only a byte-for-byte copy may ever be deleted.
     faces_changed = False
     listing = os.listdir(TEST_IMAGES_DIR)
     touched_disk = False
     for f in listing:
         m = _DUP_NAME_PATTERN.match(f)
         if m:
-            touched_disk = True
             orig_name = m.group(1) + m.group(2)
             orig_path = os.path.join(TEST_IMAGES_DIR, orig_name)
             dup_path = os.path.join(TEST_IMAGES_DIR, f)
-            if os.path.exists(orig_path):
-                try:
+            try:
+                if os.path.isfile(orig_path) and filecmp.cmp(orig_path, dup_path, shallow=False):
                     os.remove(dup_path)
-                    logger.info("Removed duplicate file from disk: %s", f)
-                except Exception:
-                    pass
-            else:
-                try:
-                    os.rename(dup_path, orig_path)
-                    logger.info("Renamed %s back to %s", f, orig_name)
-                except Exception:
-                    pass
+                    touched_disk = True
+                    logger.info("Removed identical copy from disk: %s", f)
+            except OSError as exc:
+                logger.warning("Could not compare %s with %s: %s", f, orig_name, exc)
 
-    if touched_disk:   # only re-list when the de-dup pass actually renamed or removed something
+    if touched_disk:   # only re-list when the de-dup pass actually removed something
         listing = os.listdir(TEST_IMAGES_DIR)
     disk_filenames = set(f for f in listing if f.lower().endswith(IMAGE_EXTENSIONS))
     disk_paths = set(f'test_images/{f}' for f in disk_filenames)
@@ -605,8 +692,21 @@ def _seed_no_face_cache(indexed_face_paths: set) -> dict:
     return seeded
 
 
+FACE_SAVE_EVERY = 2000      # photos
+
+
+def _save_faces(found) -> int:
+    if found:
+        paths, embeddings, confident = zip(*found)
+        storage.add(np.array(embeddings, dtype='float32'), list(paths), confident=confident)
+        storage.save()
+        with open(CONFIG.paths_file, 'w') as f:
+            json.dump(list(dict.fromkeys(storage.paths)), f, indent=2)      # one entry per photo, not per face
+    return len(found)
+
+
 def _run_face_detection_stage(all_files=None) -> int:
-    """Detect faces + extract embeddings for files not yet in face storage. Returns how many faces were added.
+    """Find every recognisable face in files not yet in face storage. Returns how many faces were added.
 
     Photos that were scanned and had no face are remembered (keyed by mtime/size) so later passes skip them
     instead of re-running detection on the same faceless photos every time.
@@ -640,52 +740,48 @@ def _run_face_detection_stage(all_files=None) -> int:
     results = []
     faceless = {}
     results_lock = threading.Lock()
-    progress_lock = threading.Lock()
 
     def _detect(path):
         full_path = _resolve_photo_path(path)
-        img = cv2.imread(full_path)
+        img = read_image(full_path)
         if img is None or ai_pool is None:
             return   # unreadable right now: don't cache, retry next pass
         try:
             with ai_pool.borrow() as engine:
-                faces = engine.get_faces(img)
+                faces = usable_faces(engine.get_faces(img), CONFIG.face_model)
             if not faces:
                 sig = _file_signature(path)
                 if sig is not None:
                     with results_lock:
                         faceless[path] = sig
                 return
-            faces.sort(key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]), reverse=True)
             with results_lock:
-                results.append((path, faces[0].embedding))
+                results.extend((path, face.embedding, face.confident) for face in faces)
         except Exception as exc:
             logger.warning("Face detection failed on %s: %s", path, exc)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=CONFIG.effective_workers) as executor:
-        futures = [executor.submit(_detect, path) for path in new_files]
-        for i, _ in enumerate(concurrent.futures.as_completed(futures)):
-            with progress_lock:
-                indexing_job['processed'] = i + 1
-                indexing_job['progress'] = round(100 * (i + 1) / max(1, len(new_files)))
-                indexing_job['message'] = f'Detecting faces ({i + 1}/{len(new_files)})…'
-
-    pruned.update(faceless)
-    _save_no_face_cache(pruned)
-
-    if results:
-        paths, embeddings = zip(*results)
-        storage.add(np.array(embeddings, dtype='float32'), list(paths))
-        storage.save()
-        with open(CONFIG.paths_file, 'w') as f:
-            json.dump(storage.paths, f, indent=2)
-
-    return len(results)
+    # Save as the scan goes, so that closing the app or an empty battery costs minutes, not the whole scan.
+    added = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, CONFIG.effective_workers)) as executor:
+        for start in range(0, len(new_files), FACE_SAVE_EVERY):
+            part = new_files[start:start + FACE_SAVE_EVERY]
+            for i, _ in enumerate(executor.map(_detect, part), start=start + 1):
+                indexing_job['processed'] = i
+                indexing_job['progress'] = round(100 * i / max(1, len(new_files)))
+                indexing_job['message'] = f'Detecting faces ({i}/{len(new_files)})…'
+            added += _save_faces(results)
+            results.clear()
+            pruned.update(faceless)
+            _save_no_face_cache(pruned)
+    return added
 
 
-def _run_semantic_reindex_stage(all_files=None):
-    """Incrementally add CLIP embeddings for images not yet in the semantic index."""
+def _run_semantic_reindex_stage(all_files=None, progress=None):
+    """Incrementally add CLIP embeddings for images not yet in the semantic index.
+
+    `progress` is the dict that receives status updates (default: the public indexing_job)."""
     global search_storage, search_engine
+    progress = indexing_job if progress is None else progress
     if search_storage is None:
         search_storage = VectorStorage(index_path=CONFIG.search_index_path, vector_path=CONFIG.vector_path)
 
@@ -694,13 +790,13 @@ def _run_semantic_reindex_stage(all_files=None):
     already_indexed = set(search_storage.paths)
     new_paths = [p for p in all_files if p not in already_indexed]
 
-    indexing_job.update(
+    progress.update(
         stage='embedding', progress=0, processed=0, total=max(1, len(new_paths)),
         message=f'Building semantic embeddings for {len(new_paths)} new images…',
     )
 
     if not new_paths:
-        indexing_job.update(progress=100, processed=0, total=0)
+        progress.update(progress=100, processed=0, total=0)
         return
 
     if search_engine is None:
@@ -708,7 +804,7 @@ def _run_semantic_reindex_stage(all_files=None):
             search_engine = SearchEngine()
         except Exception as exc:
             logger.warning('SearchEngine unavailable for CLIP embeddings: %s', exc)
-            indexing_job.update(progress=100, message='SearchEngine skipped (models not ready)')
+            progress.update(progress=100, message='SearchEngine skipped (models not ready)')
             return
 
     clip_vectors = []
@@ -720,21 +816,47 @@ def _run_semantic_reindex_stage(all_files=None):
     chunk = max(8, getattr(search_engine, 'batch_size', 8) * 2)
     for start in range(0, len(new_paths), chunk):
         part = new_paths[start:start + chunk]
-        embeddings = search_engine.get_image_embeddings([_resolve_photo_path(p) for p in part])
+        embeddings = search_engine.get_photo_embeddings([_resolve_photo_path(p) for p in part])
         for path, emb in zip(part, embeddings):
             if emb is not None:
                 valid_paths.append(path)
                 clip_vectors.append(emb)
         done = min(start + chunk, len(new_paths))
-        indexing_job['processed'] = done
-        indexing_job['progress'] = round(100 * done / max(1, len(new_paths)))
-        indexing_job['message'] = f'Building semantic embeddings ({done}/{len(new_paths)})…'
+        progress['processed'] = done
+        progress['progress'] = round(100 * done / max(1, len(new_paths)))
+        progress['message'] = f'Building semantic embeddings ({done}/{len(new_paths)})…'
 
     if clip_vectors:
         search_storage.add(np.array(clip_vectors, dtype='float32'), valid_paths)
         search_storage.save()
 
-    indexing_job.update(processed=len(new_paths), progress=100)
+    progress.update(processed=len(new_paths), progress=100)
+
+
+def _run_face_and_semantic_stages(files) -> int:
+    """Run both model stages for `files`; returns how many faces were added.
+
+    On a GPU they run side by side: each stage alone leaves the GPU idle while Python prepares its next input.
+    On a CPU they would only compete for the same cores, so they run one after the other."""
+    if not CONFIG.use_gpu:
+        faces_added = _run_face_detection_stage(files)
+        _run_semantic_reindex_stage(files)
+        return faces_added
+
+    # Seeding the no-face cache assumes that everything in the semantic index was already scanned for faces. Create
+    # it up front, so an interrupted parallel run can't make unscanned photos look faceless.
+    if not os.path.exists(NO_FACE_CACHE_FILE):
+        _seed_no_face_cache(set(storage.paths) if storage is not None else set())
+
+    semantic = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_run_semantic_reindex_stage, files, semantic)
+        faces_added = _run_face_detection_stage(files)
+        while not future.done():                       # faces are finished: show the embedding progress instead
+            indexing_job.update(dict(semantic))
+            concurrent.futures.wait([future], timeout=0.5)
+        future.result()
+    return faces_added
 
 
 def _people_db_exists() -> bool:
@@ -768,9 +890,20 @@ def _run_clustering_stage():
         # Order-stable clustering (engines/stable_cluster.py): the people found depend only on WHICH photos are in the
         # library, never on the order they were uploaded/indexed in. Thresholds are tuned per face model.
         cfg = clustering_config(CONFIG.face_model)
-        labels = StableIncrementalClusterer(dim=embeddings.shape[1], **cfg).fit_predict(np.asarray(embeddings, dtype='float32'))
+        confident = getattr(storage, 'confident', None)
+        if confident is None:
+            confident = np.ones(total_faces, dtype=bool)
+        labels = group_faces(embeddings, face_paths, confident, cfg)
         indexing_job.update(progress=75, message='Saving people database…')
-        PersonManager().save_people(labels, face_paths, overwrite=True)
+        # The first photo is the person's cover picture: prefer photos of them alone, then photos with few people.
+        people_in_photo = Counter(face_paths)
+        order = sorted(range(total_faces), key=lambda i: people_in_photo[face_paths[i]])
+        people = PersonManager()
+        names = person_names.assign(_named_people(people), embeddings, face_paths, labels)
+        people.save_people([labels[i] for i in order], [face_paths[i] for i in order], overwrite=True, names=names)
+        storage.set_labels(labels)
+        if os.path.exists(_pending_names_file()):
+            os.remove(_pending_names_file())
         unique_clusters = len(set(l for l in labels if l != -1))
         indexing_job.update(progress=100, processed=total_faces, message=f'Discovered {unique_clusters} people')
     except Exception as exc:
@@ -802,13 +935,16 @@ def run_indexing_job():
 
             faces_changed = _reconcile_storage_with_disk()
             files = _library_files()            # one directory scan, shared by both stages and the end-of-pass check
-            faces_added = _run_face_detection_stage(files)
-            _run_semantic_reindex_stage(files)
+            faces_added = _run_face_and_semantic_stages(files)
             # Re-clustering is the expensive step and only changes the result when the face set changed.
-            if faces_added or faces_changed or not _people_db_exists():
+            unfinished = _read_face_index_version() == FACE_INDEX_VERSION + SCANNING
+            if faces_added or faces_changed or unfinished or not _people_db_exists():
                 _run_clustering_stage()
             else:
                 indexing_job.update(stage='clustering', progress=100, processed=0, total=0, message='No new faces - people unchanged')
+
+            if ai_pool is not None:
+                _write_face_index_version()
 
             if _count_library_photos() == len(files):
                 break
@@ -819,17 +955,35 @@ def run_indexing_job():
         indexing_job.update(status='error', error=str(exc), message=f'Failed: {exc}')
 
 
+def _check_photo(path):
+    if os.path.getsize(path) == 0:
+        raise ValueError('the file is empty')
+    if read_image(path) is None:
+        raise ValueError('the file is damaged or not a photo')
+
+
+def _store_photo(source, name):
+    if name.lower().endswith(HEIC_EXTENSIONS):
+        with heic_to_jpeg(source) as jpeg:
+            return store_upload(jpeg, TEST_IMAGES_DIR, os.path.splitext(name)[0] + '.jpg', check=_check_photo)
+    return store_upload(source, TEST_IMAGES_DIR, name, check=_check_photo)
+
+
 @app.post('/upload')
 async def upload_images(background_tasks: BackgroundTasks, files: List[UploadFile] = File(...)):
-    saved = []
+    saved, rejected = [], []
     for f in files:
-        if not f.filename.lower().endswith(IMAGE_EXTENSIONS):
-            continue
-        safe_name = os.path.basename(f.filename)
-        dest = os.path.join(TEST_IMAGES_DIR, safe_name)
-        with open(dest, 'wb') as out:
-            shutil.copyfileobj(f.file, out)
-        saved.append(safe_name)
+        name = os.path.basename(f.filename or '')
+        try:
+            if not name.lower().endswith(IMAGE_EXTENSIONS + HEIC_EXTENSIONS):
+                raise ValueError('not a supported photo type')
+            saved.append(await run_in_threadpool(_store_photo, f.file, name))
+        except (ValueError, OSError) as exc:
+            logger.warning('Upload of %s refused: %s', name, exc)
+            rejected.append({'name': name, 'reason': str(exc) if isinstance(exc, ValueError) else 'could not be stored'})
+
+    if not saved:
+        return {'saved': [], 'rejected': rejected, 'count': 0, 'indexing_started': False}
 
     started = False
     with indexing_job_lock:
@@ -847,7 +1001,7 @@ async def upload_images(background_tasks: BackgroundTasks, files: List[UploadFil
             background_tasks.add_task(run_indexing_job)
             started = True
 
-    return {'saved': saved, 'count': len(saved), 'indexing_started': started}
+    return {'saved': saved, 'rejected': rejected, 'count': len(saved), 'indexing_started': started}
 
 
 @app.post('/index/start')

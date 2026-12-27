@@ -77,6 +77,18 @@ def is_browser_playable(path: str) -> bool:
     return _video_ok(info) and _audio_ok(info)
 
 
+_X264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23']
+_NVENC = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+
+
+def _use_gpu() -> bool:
+    try:
+        from config.vision_config import CONFIG
+        return 'CUDAExecutionProvider' in list(CONFIG.providers)[:1]
+    except Exception:
+        return False
+
+
 def transcode_to_mp4(src: str, dest: str) -> bool:
     """Write a browser-playable H.264/AAC MP4 of `src` to `dest` (atomically). True on success; `src` is untouched."""
     exe = ffmpeg_exe()
@@ -85,9 +97,12 @@ def transcode_to_mp4(src: str, dest: str) -> bool:
         return False
     info = probe(src)
     # Re-use streams that are already fine (fast, lossless); re-encode only what a browser can't play.
-    vcodec = ['-c:v', 'copy'] if _video_ok(info) else [
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
+    # NVIDIA's encoder refuses some videos (e.g. very small ones), so the CPU encoder stays as the second attempt.
+    if _video_ok(info):
+        attempts = [['-c:v', 'copy']]
+    else:
+        frame = ['-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
+        attempts = [encoder + frame for encoder in ([_NVENC, _X264] if _use_gpu() else [_X264])]
     acodec = ['-c:a', 'copy'] if info['audio'] in ('aac', 'mp3') else (
         ['-an'] if info['audio'] is None else ['-c:a', 'aac', '-b:a', '128k'])
     folder = os.path.dirname(os.path.abspath(dest))
@@ -95,10 +110,15 @@ def transcode_to_mp4(src: str, dest: str) -> bool:
     fd, tmp = tempfile.mkstemp(suffix='.mp4', prefix='.convert_', dir=folder)
     os.close(fd)
     try:
-        result = subprocess.run([exe, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, *vcodec, *acodec,
-                                 '-movflags', '+faststart', tmp],
-                                capture_output=True, text=True, errors='ignore', creationflags=_NO_WINDOW)
-        if result.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        for vcodec in attempts:
+            result = subprocess.run([exe, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, *vcodec, *acodec,
+                                     '-movflags', '+faststart', tmp],
+                                    capture_output=True, text=True, errors='ignore', creationflags=_NO_WINDOW)
+            converted = result.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0
+            if converted:
+                logger.info('Converted %s with %s', os.path.basename(src), vcodec[1])
+                break
+        if not converted:
             logger.error('ffmpeg failed converting %s (exit %s): %s', src, result.returncode, result.stderr.strip()[-400:])
             return False
         os.replace(tmp, dest)

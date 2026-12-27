@@ -16,9 +16,10 @@ class PersonManager:
                 return json.load(f)
         return {}
 
-    def save_people(self, clusters, valid_paths, overwrite=False):
+    def save_people(self, clusters, valid_paths, overwrite=False, names=None):
         """
         Syncs clustering results to the DB.
+        names: optional {label: name} for people the user has named.
         overwrite=True will WIPE the database clean before saving (Useful for tuning).
         """
         if overwrite:
@@ -35,10 +36,10 @@ class PersonManager:
                 self.people[person_id] = {"name": f"Person {int(label) + 1}", "photos": []}
             elif self.people[person_id].get("name") in ("Unknown", None, ""):
                 self.people[person_id]["name"] = f"Person {int(label) + 1}"
+            if names and int(label) in names:
+                self.people[person_id]["name"] = names[int(label)]
             
-            # Avoid duplicates
-            if valid_paths[i] not in self.people[person_id]["photos"]:
-                self.people[person_id]["photos"].append(valid_paths[i])
+            self.people[person_id]["photos"].append(valid_paths[i])     # duplicates are removed below
         
         # Ensure all photo lists within every person are strictly deduplicated
         for pid in list(self.people.keys()):

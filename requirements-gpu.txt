@@ -6,7 +6,7 @@ numpy
 opencv-python-headless
 faiss-cpu
 Pillow
-tokenizers
+tokenizers<1
 requests
 watchdog
 pydantic

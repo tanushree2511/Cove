@@ -3,12 +3,13 @@ import time
 from typing import Optional, Union, List
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from tokenizers import Tokenizer
 
 from config.vision_config import CONFIG, VisionConfig, get_logger
 from config.hardware import cpu_config
-from config.runtime import create_session, create_sessions
+from config.runtime import create_session, create_sessions, quality_of
+from engines.image_io import read_image
 
 logger = get_logger(__name__)
 
@@ -34,6 +35,53 @@ def resolve_clip_model(model_dir: str):
     return model_id, os.path.join(model_dir, image_file), os.path.join(model_dir, text_file)
 
 
+# Photos are embedded from three views, averaged: the centre crop, the whole photo squeezed to a square, and the whole
+# photo on a square background. A centre crop alone cuts off the sides. COCO captions, 5,000 photos: right photo in the
+# top 10 for 69% instead of 65%. Costs three encoder passes, so only fast GPUs use it.
+MULTI_VIEW_SUFFIX = "+views3"
+_BACKGROUND = (122, 116, 104)       # CLIP's mean colour
+
+
+def _open_photo(image_input: Union[str, Image.Image]) -> Image.Image:
+    """RGB image the right way up. OpenCV is the fallback for damaged files that Pillow refuses."""
+    if not isinstance(image_input, str):
+        return image_input.convert("RGB")
+    try:
+        with Image.open(image_input) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode.startswith("I"):                     # 16-bit: convert("RGB") would clip instead of scaling
+                img = Image.fromarray((np.asarray(img).astype("float32") / 257).clip(0, 255).astype("uint8"))
+            return img.convert("RGB")
+    except Exception:
+        pixels = read_image(image_input)
+        if pixels is None:
+            raise
+        return Image.fromarray(np.ascontiguousarray(pixels[:, :, ::-1]))
+
+
+def _half_precision(model_file: str, cfg) -> str:
+    """NVIDIA GPUs run the image encoder twice as fast in half precision, with the same embeddings (cosine 0.9999).
+    The converted copy is made once and kept next to the original; without it the original is used."""
+    if "CUDAExecutionProvider" not in cfg.providers[:1] or "int8" in model_file:
+        return model_file
+    half = f"{os.path.splitext(model_file)[0]}.fp16.onnx"
+    if os.path.isfile(half) and os.path.getmtime(half) >= os.path.getmtime(model_file):
+        return half
+    temp = f"{half}.{os.getpid()}.tmp"
+    try:
+        import onnx
+        from onnxruntime.transformers.float16 import convert_float_to_float16
+        logger.info("Preparing the search model for this GPU (once)...")
+        onnx.save(convert_float_to_float16(onnx.load(model_file), keep_io_types=True), temp)
+        os.replace(temp, half)
+        return half
+    except Exception as exc:
+        logger.warning("Could not prepare a half-precision search model: %s", exc)
+        if os.path.exists(temp):
+            os.remove(temp)
+        return half if os.path.isfile(half) else model_file       # the other service may have just made it
+
+
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
@@ -51,15 +99,18 @@ class SearchEngine:
         image_cfg = profile.config if profile else cpu_config("cpu", os.cpu_count() or 1, 8)
         self.batch_size = profile.clip_batch_size if profile else 8
         self.providers = image_cfg.providers
-        # The text encoder is tiny (77 tokens) - always run it on the CPU: no accelerator start-up/compile cost
-        # for a second model, and it behaves identically on every platform.
-        text_cfg = cpu_config("cpu-text", min(4, image_cfg.intra_threads if not image_cfg.accelerator else (os.cpu_count() or 2)), 1)
+        # The text encoder shares an NVIDIA GPU with the image encoder if it has the memory. Elsewhere it runs on the CPU: it is tiny (77
+        # tokens), and other accelerators would add a start-up/compile cost for a second model.
+        if "CUDAExecutionProvider" in image_cfg.providers[:1] and not (profile and profile.low_vram):
+            text_cfg = image_cfg
+        else:
+            text_cfg = cpu_config("cpu-text", min(4, image_cfg.intra_threads if not image_cfg.accelerator else (os.cpu_count() or 2)), 1)
 
         logger.info("Loading CLIP models (%s) from %s on %s (batch %d)", self.model_id, self.model_dir, image_cfg.name, self.batch_size)
         try:
             # `image_cfg.sessions` replicas of the image encoder work on different batches at the same time (data
             # parallelism) so that every core stays busy; the benchmarked config says how many are worth having.
-            self.img_sessions = create_sessions(image_model, image_cfg)
+            self.img_sessions = create_sessions(_half_precision(image_model, image_cfg), image_cfg)
             self.img_session = self.img_sessions[0]
             self.txt_session = create_session(text_model, text_cfg)
             self.tokenizer = Tokenizer.from_file(tokenizer_path)
@@ -82,10 +133,7 @@ class SearchEngine:
         3. Pixel rescaling to [0, 1].
         4. Standard OpenAI CLIP normalization.
         """
-        if isinstance(image_input, str):
-            img = Image.open(image_input).convert("RGB")
-        else:
-            img = image_input.convert("RGB")
+        img = _open_photo(image_input)
 
         target_h, target_w = self._target_h, self._target_w
         w, h = img.size
@@ -104,12 +152,35 @@ class SearchEngine:
         data = (np.array(img, dtype=np.float32) / 255.0 - _CLIP_MEAN) / _CLIP_STD
         return np.ascontiguousarray(np.transpose(data, (2, 0, 1)))
 
+    def _preprocess_views(self, image_input: Union[str, Image.Image]) -> np.ndarray:
+        """The three views of a photo (see MULTI_VIEW_SUFFIX) -> float32 [3, 3, H, W]."""
+        img = _open_photo(image_input)
+        size = (self._target_w, self._target_h)
+        whole = Image.new("RGB", size, _BACKGROUND)
+        fitted = ImageOps.contain(img, size, Image.Resampling.BICUBIC)
+        whole.paste(fitted, ((size[0] - fitted.width) // 2, (size[1] - fitted.height) // 2))
+        return np.stack([self._preprocess(view) for view in (img, img.resize(size, Image.Resampling.BICUBIC), whole)])
+
+    @property
+    def multi_view(self) -> bool:
+        return quality_of(self.config) == "high"
+
+    @property
+    def photo_model_id(self) -> str:
+        """Identifies how photos are embedded; stored with the photo index."""
+        return self.model_id + (MULTI_VIEW_SUFFIX if self.multi_view else "")
+
+    def get_photo_embeddings(self, images: List[Union[str, Image.Image]]) -> List[Optional[np.ndarray]]:
+        """Embeddings for library photos, as accurate as this machine can afford."""
+        return self.get_image_embeddings(images, multi_view=self.multi_view)
+
     def _run_batch(self, batch: np.ndarray, session=None) -> np.ndarray:
         out = (session or self.img_session).run(None, {self._img_input_name: batch})[0]
         out = out.reshape(len(batch), -1)
         return out / (np.linalg.norm(out, axis=1, keepdims=True) + 1e-6)
 
-    def get_image_embeddings(self, images: List[Union[str, Image.Image]], batch_size: Optional[int] = None) -> List[Optional[np.ndarray]]:
+    def get_image_embeddings(self, images: List[Union[str, Image.Image]], batch_size: Optional[int] = None,
+                             multi_view: bool = False) -> List[Optional[np.ndarray]]:
         """L2-normalised 512-D CLIP vision embeddings for many images (None for any that fail to load).
 
         A small pipeline keeps every core busy: images are cut into batches; each batch is decoded/resized (in a pool of
@@ -126,17 +197,25 @@ class SearchEngine:
 
         def prep(i):
             try:
-                return i, self._preprocess(images[i])
+                return i, self._preprocess_views(images[i]) if multi_view else self._preprocess(images[i])[None]
             except Exception as exc:
                 logger.warning("Could not read image %s: %s", images[i] if isinstance(images[i], str) else "<frame>", exc)
                 return i, None
+
+        views = 3 if multi_view else 1
+
+        def combine(embs):                                   # average the views of each image
+            if views == 1:
+                return embs
+            mean = embs.reshape(-1, views, embs.shape[-1]).mean(axis=1)
+            return mean / (np.linalg.norm(mean, axis=1, keepdims=True) + 1e-6)
 
         started = time.perf_counter()
         if n == 1:                                           # single image: no pipeline, lowest latency
             i, x = prep(0)
             if x is not None:
                 try:
-                    results[0] = self._run_batch(x[None], sessions[0])[0]
+                    results[0] = combine(self._run_batch(x, sessions[0]))[0]
                 except Exception as exc:
                     logger.exception("Image encoding failed: %s", exc)
             return results
@@ -146,7 +225,7 @@ class SearchEngine:
         free: "queue.Queue" = queue.Queue()                  # model replicas not currently running a batch
         for s in sessions:
             free.put(s)
-        step = batch_size if self._batching_ok else 1
+        step = max(1, batch_size // views) if self._batching_ok else 1
         groups = [list(range(s0, min(s0 + step, n))) for s0 in range(0, n, step)]
         prep_workers = max(2, min(n, int(getattr(self.config, "effective_workers", 2) or 2)))
 
@@ -154,22 +233,22 @@ class SearchEngine:
             prepped = [r for r in prep_pool.map(prep, idxs) if r[1] is not None]
             if not prepped:
                 return
-            batch = np.stack([x for _, x in prepped])
+            batch = np.concatenate([x for _, x in prepped])
             session = free.get()                              # waits only if every replica is busy
             try:
                 try:
                     embs = self._run_batch(batch, session)
                 except Exception as exc:
-                    if len(prepped) > 1:                     # model may only accept batch size 1 -> degrade gracefully, once
+                    if len(batch) > 1:                     # model may only accept batch size 1 -> degrade gracefully, once
                         logger.warning("Batched CLIP inference failed (%s); switching to one image at a time", exc)
                         self._batching_ok = False
-                        embs = np.concatenate([self._run_batch(x[None], session) for _, x in prepped])
+                        embs = np.concatenate([self._run_batch(x[None], session) for x in batch])
                     else:
                         logger.exception("Image encoding failed: %s", exc)
                         return
             finally:
                 free.put(session)
-            for (i, _), e in zip(prepped, embs):
+            for (i, _), e in zip(prepped, combine(embs)):
                 results[i] = e
 
         # replicas + 1 batches in flight: one is always being decoded while every replica is computing
@@ -184,7 +263,7 @@ class SearchEngine:
             for f in [batch_pool.submit(safe_group, prep_pool, g) for g in groups]:
                 f.result()
         profile = self.config.runtime_profile
-        if profile is not None and n >= batch_size:          # feed real wall-clock throughput back (adapts to load / thermal throttling)
+        if profile is not None and n >= batch_size and not multi_view:          # feed real wall-clock throughput back (adapts to load / thermal throttling)
             profile.observe_throughput(n, time.perf_counter() - started)
         return results
 

@@ -14,7 +14,7 @@ export function PhotoModal() {
   const activeMediaModal = useAppStore((s) => s.activeMediaModal);
   const closeMediaModal  = useAppStore((s) => s.closeMediaModal);
   const openMediaModal   = useAppStore((s) => s.openMediaModal);
-  const images           = useAppStore((s) => s.images);
+  const library          = useAppStore((s) => s.images);
   const setImages        = useAppStore((s) => s.setImages);
   const setClusters      = useAppStore((s) => s.setClusters);
 
@@ -23,6 +23,7 @@ export function PhotoModal() {
 
   const isPhotoModal = activeMediaModal?.type === 'photo';
   const photo        = activeMediaModal?.item;
+  const images       = activeMediaModal?.list ?? library;   // what the arrows go through
   const currentIndex = images.findIndex((img) => img.id === photo?.id);
 
   // Reset confirm state whenever the viewed photo changes
@@ -31,11 +32,11 @@ export function PhotoModal() {
   }, [photo?.id]);
 
   const handlePrev = useCallback(() => {
-    if (currentIndex > 0) openMediaModal('photo', images[currentIndex - 1]);
+    if (currentIndex > 0) openMediaModal('photo', images[currentIndex - 1], images);
   }, [currentIndex, images, openMediaModal]);
 
   const handleNext = useCallback(() => {
-    if (currentIndex < images.length - 1) openMediaModal('photo', images[currentIndex + 1]);
+    if (currentIndex < images.length - 1) openMediaModal('photo', images[currentIndex + 1], images);
   }, [currentIndex, images, openMediaModal]);
 
   // Global keyboard handler — only active when modal is open

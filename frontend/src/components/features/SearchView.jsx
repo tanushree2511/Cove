@@ -93,6 +93,8 @@ export function SearchView() {
     return searchResults;
   }, [searchResults, filter]);
 
+  const shownPhotos = useMemo(() => filteredResults.filter((item) => item.type !== 'video'), [filteredResults]);
+
   const hasResults = searchResults.length > 0;
   const hasQuery   = searchQuery.trim().length > 0;
   const showEmpty  = hasQuery && !loading && !hasResults;
@@ -240,6 +242,7 @@ export function SearchView() {
                     image={item}
                     isSelected={selectedImages.has(item.id)}
                     onSelect={handleSelect}
+                    siblings={shownPhotos}
                   />
                 </motion.div>
               ))}

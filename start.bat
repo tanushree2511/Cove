@@ -63,31 +63,11 @@ echo [Cove] User data : %COVE_USER_DATA%
 
 :: ── 4. Worker count ───────────────────────────────────────────
 
-:: ── 5. Kill stale processes on required ports ─────────────────
-echo [Cove] Freeing ports 8000 and 8001...
-
-for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr ":8000 "') do (
-    set "PID=%%a"
-    if not "!PID!"=="0" (
-        echo [Cove] Killing PID !PID! on port 8000
-        taskkill /F /PID !PID! >nul 2>&1
-    )
-)
-
-for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr ":8001 "') do (
-    set "PID=%%a"
-    if not "!PID!"=="0" (
-        echo [Cove] Killing PID !PID! on port 8001
-        taskkill /F /PID !PID! >nul 2>&1
-    )
-)
-
-for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr ":8080 "') do (
-    set "PID=%%a"
-    if not "!PID!"=="0" (
-        echo [Cove] Killing PID !PID! on port 8080
-        taskkill /F /PID !PID! >nul 2>&1
-    )
+:: ── 5. Stop an earlier Cove (other programs are never touched) ─
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%\scripts\free_ports.ps1" -Ports "8000,8001,8080"
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
 
 :: ── Log directory ─────────────────────────────────────────────

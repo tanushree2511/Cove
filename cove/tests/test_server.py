@@ -62,7 +62,7 @@ def test_search_endpoint(mock_engines):
     assert len(data["results"]) > 0
     assert data["results"][0]["path"] == "test_images/test.jpg"
 
-@patch("cv2.imread")
+@patch("api.server.read_image")
 @patch("os.path.exists")
 def test_index_image_endpoint(mock_exists, mock_imread, mock_engines):
     """Test /index/image endpoint"""

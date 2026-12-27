@@ -1,13 +1,24 @@
 import os
 import shutil
+import sys
 
-import numpy as np
-from PIL import Image
+_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+
+from config.vision_config import CONFIG
+
+# The progress lines use emoji, which a piped Windows console (cp1252) cannot encode.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 
 DEFAULT_SOURCE_ROOT = "image_dataset/archive/lfw-deepfunneled/lfw-deepfunneled"
 DEFAULT_CACHE_ROOT = os.path.expanduser("~/scikit_learn_data/lfw_home/lfw_funneled")
-DEFAULT_DEST_DIR = "test_images"
+DEFAULT_DEST_DIR = os.path.join(CONFIG.user_data_dir, "test_images")   # the folder the app indexes
 
 
 def _count_images(directory: str) -> int:
@@ -51,28 +62,14 @@ def _download_lfw_people(dest_dir: str) -> int:
 
     print("No local LFW archive found. Downloading the public LFW People dataset...")
     try:
-        dataset = fetch_lfw_people(color=True, resize=1.0, download_if_missing=True)
+        # Only used to download and unpack the archive. The arrays it returns are small float crops, so the
+        # original 250x250 JPEGs are copied from scikit-learn's cache instead (the filters keep this call cheap).
+        fetch_lfw_people(min_faces_per_person=100, resize=0.1, download_if_missing=True)
     except Exception as exc:
         print(f"❌ Failed to download the public LFW dataset: {exc}")
         return 0
 
-    count = 0
-    for index, image in enumerate(dataset.images):
-        label = dataset.target_names[dataset.target[index]].replace(" ", "_")
-        dst_path = os.path.join(dest_dir, f"{label}_{index:05d}.jpg")
-        if os.path.exists(dst_path):
-            continue
-
-        image_array = np.asarray(image)
-        if image_array.dtype != np.uint8:
-            image_array = np.clip(image_array, 0, 255).astype(np.uint8)
-
-        Image.fromarray(image_array).save(dst_path, format="JPEG", quality=95)
-        count += 1
-        if count % 100 == 0:
-            print(f"Saved {count} images...", end='\r')
-
-    return count
+    return _copy_local_dataset(DEFAULT_CACHE_ROOT, dest_dir)
 
 
 def ensure_test_images(

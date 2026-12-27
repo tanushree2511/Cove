@@ -4,7 +4,6 @@ import queue
 import threading
 import time
 
-import cv2
 import numpy as np
 from tqdm import tqdm
 
@@ -15,6 +14,8 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from engines.ai_engine import AIEnginePool
+from engines.face_quality import usable_faces
+from engines.image_io import read_image
 from pipeline.prepare_lfw import ensure_test_images
 from engines.vector_storage import VectorStorage
 from config.vision_config import CONFIG, get_logger, setup_logging
@@ -22,7 +23,7 @@ from config.vision_config import CONFIG, get_logger, setup_logging
 setup_logging()
 logger = get_logger(__name__)
 
-IMG_FOLDER = "test_images"
+IMG_FOLDER = os.path.join(CONFIG.user_data_dir, "test_images")
 PATHS_FILE = CONFIG.paths_file
 
 
@@ -41,25 +42,20 @@ def scan_worker(worker_id, file_queue, result_list, lock, pool, progress=None, p
             break
 
         try:
-            img = cv2.imread(path)
+            img = read_image(os.path.join(CONFIG.user_data_dir, path))
             if img is None:
                 logger.warning("%s: Unable to read image", path)
                 continue
 
             # Borrow engine only when needed for inference
             with pool.borrow() as engine:
-                faces = engine.get_faces(img)
+                faces = usable_faces(engine.get_faces(img), CONFIG.face_model)
                 
             if not faces:
                 continue
 
-            faces.sort(
-                key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]),
-                reverse=True,
-            )
-
             with lock:
-                result_list.append((path, faces[0].embedding))
+                result_list.extend((path, face.embedding, face.confident) for face in faces)
 
         except Exception as exc:
             logger.exception("Worker %s failed to process %s: %s", worker_id, path, exc)
@@ -95,7 +91,7 @@ def main():
 
     existing_paths = set(stored_paths)
     all_files = sorted(
-        [os.path.join(IMG_FOLDER, f) for f in os.listdir(IMG_FOLDER) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
+        [f"test_images/{f}" for f in os.listdir(IMG_FOLDER) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
     )
     new_files = [path for path in all_files if path not in existing_paths]
 
@@ -146,13 +142,13 @@ def main():
     if results:
         # Fix: Save to embeddings.npy (Face Embeddings) instead of image_vectors.npy
         storage = VectorStorage(index_path=CONFIG.faiss_index_path, vector_path=CONFIG.embeddings_file)
-        paths, embeddings = zip(*results)
+        paths, embeddings, confident = zip(*results)
         vectors = np.array(embeddings, dtype="float32")
-        storage.add(vectors, list(paths))
+        storage.add(vectors, list(paths), confident=confident)
         storage.save()
         logger.info("Saved %d embeddings to %s", len(vectors), CONFIG.faiss_index_path)
 
-        processed_paths = [path for path, _ in results]
+        processed_paths = list(dict.fromkeys(paths))
         stored_paths.extend(processed_paths)
         try:
             with open(PATHS_FILE, "w") as f:
@@ -160,7 +156,7 @@ def main():
         except OSError as exc:
             logger.warning("Failed to write paths file: %s", exc)
 
-    logger.info("Pipeline complete. Added %d new images.", len(results))
+    logger.info("Pipeline complete. Added %d faces.", len(results))
 
 
 if __name__ == "__main__":

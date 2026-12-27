@@ -10,6 +10,9 @@ from config.vision_config import CONFIG, get_logger
 logger = get_logger(__name__)
 
 
+UNGROUPED = -2
+
+
 class VectorStorage:
     def __init__(self, dimension: int = 512, index_path: str = CONFIG.faiss_index_path, vector_path: str = CONFIG.vector_path):
         self.dimension = dimension
@@ -39,6 +42,8 @@ class VectorStorage:
 
         self._load_paths()
         self._load_vectors()
+        self.confident = self._load_flags("confident", bool)
+        self.labels = self._load_flags("labels", int)
         self._reindex_paths()
 
     def _load_paths(self):
@@ -73,6 +78,19 @@ class VectorStorage:
         except Exception as exc:
             logger.warning("Failed to load cached vectors (%s): %s", self.vector_path, exc)
             self.vector_matrix = None
+
+    def _load_flags(self, name, dtype):
+        """A value per vector, used by the face index only: `confident` (may this face join groups?) and `labels` (the
+        person it was grouped into, UNGROUPED if added since). None when never recorded."""
+        try:
+            values = np.load(f"{self.index_path}.{name}.npy")
+            return values.astype(dtype) if len(values) == len(self.paths) else None
+        except (OSError, ValueError):
+            return None
+
+    def set_labels(self, labels):
+        self.labels = np.asarray(labels, dtype=int)
+        self._atomic_array_save(f"{self.index_path}.labels.npy", self.labels)
 
     def _reindex_paths(self):
         self.path_to_index = {path: idx for idx, path in enumerate(self.paths)}
@@ -149,12 +167,19 @@ class VectorStorage:
             return
         self._atomic_array_save(self.vector_path, self.vector_matrix)
 
-    def add(self, vectors: np.ndarray, new_paths: list):
+    def add(self, vectors: np.ndarray, new_paths: list, confident=None):
         if vectors.size == 0:
             return
         vectors = np.array(vectors, dtype="float32")
         faiss.normalize_L2(vectors)
         self.index.add(vectors)
+        if confident is not None and (self.confident is not None or not self.paths):
+            earlier = self.confident if self.confident is not None else np.zeros(0, dtype=bool)
+            self.confident = np.concatenate([earlier, np.asarray(confident, dtype=bool)])
+        else:
+            self.confident = None
+        if self.labels is not None:
+            self.labels = np.concatenate([self.labels, np.full(len(new_paths), UNGROUPED)])
         self.paths.extend(new_paths)
         self._append_vectors(vectors)
         self._reindex_paths()
@@ -173,6 +198,10 @@ class VectorStorage:
         self._atomic_index_save()
         self._save_paths()
         self._save_vectors()
+        if self.confident is not None:
+            self._atomic_array_save(f"{self.index_path}.confident.npy", self.confident)
+        if self.labels is not None:
+            self.set_labels(self.labels)
 
     def get_vector_by_path(self, path: str):
         idx = self.path_to_index.get(path)

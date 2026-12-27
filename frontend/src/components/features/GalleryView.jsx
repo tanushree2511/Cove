@@ -8,7 +8,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Plus, X, Film, Image as ImageIcon } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
-import { fetchAllImages, uploadImages, fetchPersonPhotos } from '@/lib/coveApi';
+import { fetchAllImages, describeImport, uploadImages, fetchPersonPhotos } from '@/lib/coveApi';
 import { fetchVideos, uploadVideos, fetchPersonVideos } from '@/lib/videoApi';
 import { PhotoCard } from './PhotoCard';
 import { toast } from 'sonner';
@@ -170,7 +170,7 @@ export function GalleryView() {
   }, [images, videos, libraryFilter, selectedPersonFilter, personPhotos]);
 
   // Group media by date, chunk into virtualizer rows
-  const { rows } = useMemo(() => {
+  const { rows, shownPhotos } = useMemo(() => {
     const groups = new Map();
     for (const item of combinedMedia) {
       const date = item.date || 'Recent';
@@ -179,16 +179,18 @@ export function GalleryView() {
     }
 
     const rows = [];
+    const shownPhotos = [];          // in the order they appear on screen
     Array.from(groups.entries())
       .sort(([a], [b]) => b.localeCompare(a))
       .forEach(([date, items]) => {
         rows.push({ type: 'header', date });
+        for (const item of items) if (item.type !== 'video') shownPhotos.push(item);
         for (let i = 0; i < items.length; i += columns) {
           rows.push({ type: 'images', images: items.slice(i, i + columns) });
         }
       });
 
-    return { rows };
+    return { rows, shownPhotos };
   }, [combinedMedia, columns]);
 
   const virtualizer = useVirtualizer({
@@ -232,6 +234,7 @@ export function GalleryView() {
       error: null,
     });
 
+    let rejected = [];
     try {
       if (photoFiles.length > 0) {
         const uploadRes = await uploadImages(photoFiles, (info) => {
@@ -242,6 +245,7 @@ export function GalleryView() {
             fileName: info.fileName,
           });
         });
+        rejected = uploadRes?.rejected || [];
         if (uploadRes?.indexing_started || (uploadRes?.saved && uploadRes.saved.length > 0)) {
           setIndexingStatus({
             isIndexing: true,
@@ -278,7 +282,9 @@ export function GalleryView() {
         progress: 100,
       });
 
-      toast.success(`Imported ${files.length} item${files.length !== 1 ? 's' : ''}`);
+      const outcome = describeImport(files.length, rejected);
+      if (outcome.ok) toast.success(outcome.message);
+      else toast.warning(outcome.message);
       fetchAllImages().then(setImages);
       fetchVideos().then(setVideos);
     } catch (err) {
@@ -300,7 +306,7 @@ export function GalleryView() {
             {
               description: 'Photos & Videos',
               accept: {
-                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp'],
+                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.heic', '.heif'],
                 'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
               },
             },
@@ -360,7 +366,7 @@ export function GalleryView() {
           ref={fileInputRef}
           type="file"
           multiple
-          accept="image/*,video/*"
+          accept="image/*,video/*,.heic,.heif"
           className="hidden"
           onChange={handleFileInputChange}
         />
@@ -407,7 +413,7 @@ export function GalleryView() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,video/*"
+        accept="image/*,video/*,.heic,.heif"
         className="hidden"
         onChange={handleFileInputChange}
       />
@@ -527,6 +533,7 @@ export function GalleryView() {
                     image={item}
                     isSelected={selectedImages.has(item.id)}
                     onSelect={handleSelect}
+                    siblings={shownPhotos}
                   />
                 ))}
               </div>

@@ -13,7 +13,7 @@ export const useAppStore = create((set, get) => ({
   sidebarCollapsed: false,
   selectedImages: new Set(),
   activeView: 'library',
-  activeMediaModal: null, // { type: 'photo' | 'video', item: Object } | null
+  activeMediaModal: null, // { type: 'photo' | 'video', item: Object, list?: Object[] } | null
   selectedPersonFilter: null, // { id: string, name: string } | null
   libraryFilter: 'all', // 'all' | 'photos' | 'videos'
   theme: 'dark',
@@ -141,7 +141,8 @@ export const useAppStore = create((set, get) => ({
   },
 
   // --- Media Lightbox Modal ---
-  openMediaModal: (type, item) => set({ activeMediaModal: { type, item } }),
+  // `list`: the photos the previous/next arrows go through (default: the whole library)
+  openMediaModal: (type, item, list) => set({ activeMediaModal: { type, item, list } }),
   closeMediaModal: () => set({ activeMediaModal: null }),
 
   // --- Person Filter ---

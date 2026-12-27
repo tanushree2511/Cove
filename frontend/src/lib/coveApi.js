@@ -170,6 +170,7 @@ export async function uploadImages(fileList, onProgress) {
   let processedFiles = 0;
   let loadedBytesSoFar = 0;
   let totalSaved = [];
+  const totalRejected = [];
   let indexingStarted = false;
 
   for (let i = 0; i < files.length; i += BATCH_SIZE) {
@@ -208,6 +209,7 @@ export async function uploadImages(fileList, onProgress) {
           try {
             const data = JSON.parse(xhr.responseText);
             if (data.saved) totalSaved.push(...data.saved);
+            if (data.rejected) totalRejected.push(...data.rejected);
             if (data.indexing_started) indexingStarted = true;
           } catch {
             // fallback
@@ -236,7 +238,7 @@ export async function uploadImages(fileList, onProgress) {
     });
   }
 
-  return { saved: totalSaved, count: totalSaved.length, indexing_started: indexingStarted };
+  return { saved: totalSaved, rejected: totalRejected, count: totalSaved.length, indexing_started: indexingStarted };
 }
 
 /** Real system stats (GPU availability, worker pool, library size) — no fabricated metrics */
@@ -252,4 +254,14 @@ export async function getSystemStats() {
     totalImages: imagesPage?.total ?? 0,
     totalPeople: people.total ?? 0,
   };
+}
+
+/** Tell the user what an import did, including files that were refused. */
+export function describeImport(total, rejected = []) {
+  const done = total - rejected.length;
+  const imported = `Imported ${done} item${done !== 1 ? 's' : ''}`;
+  if (rejected.length === 0) return { ok: true, message: imported };
+  const names = rejected.slice(0, 3).map((r) => `${r.name} (${r.reason})`).join(', ');
+  const more = rejected.length > 3 ? ` and ${rejected.length - 3} more` : '';
+  return { ok: false, message: `${done > 0 ? `${imported}. ` : ''}Not imported: ${names}${more}` };
 }
