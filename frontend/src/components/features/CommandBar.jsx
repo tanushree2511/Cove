@@ -105,7 +105,7 @@ export function CommandBar() {
       }
 
       if (videoFiles.length > 0) {
-        await uploadVideos(videoFiles, (info) => {
+        const videoRes = await uploadVideos(videoFiles, (info) => {
           setUploadState({
             progress: info.percent,
             bytesUploaded: info.loaded,
@@ -113,17 +113,21 @@ export function CommandBar() {
             fileName: info.fileName,
           });
         });
-        setVideoIndexingStatus({
-          status: 'processing',
-          current: 1,
-          total: videoFiles.length,
-          message: `AI analyzing ${videoFiles[0]?.name || 'video'} (1/${videoFiles.length})...`,
-        });
+        rejected = [...rejected, ...videoRes.rejected];
+        if (videoRes.count > 0) {
+          setVideoIndexingStatus({
+            status: 'processing',
+            current: 1,
+            total: videoRes.count,
+            message: `AI analyzing ${videoRes.count} video${videoRes.count !== 1 ? 's' : ''}...`,
+          });
+        }
       }
 
       setUploadState({
         isUploading: false,
-        isCompleted: true,
+        isCompleted: rejected.length < files.length,
+        totalFiles: files.length - rejected.length,
         progress: 100,
       });
 
@@ -151,7 +155,7 @@ export function CommandBar() {
             {
               description: 'Photos & Videos',
               accept: {
-                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.heic', '.heif'],
+                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff', '.heic', '.heif'],
                 'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
               },
             },

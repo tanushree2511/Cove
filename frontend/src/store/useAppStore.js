@@ -50,6 +50,11 @@ export const useAppStore = create((set, get) => ({
     totalPeople: 0,
   },
 
+  // Which Cove services do not answer right now
+  unreachable: { photos: false, videos: false },
+  setUnreachable: (service, down) =>
+    set((s) => (s.unreachable[service] === down ? s : { unreachable: { ...s.unreachable, [service]: down } })),
+
   setVideoIndexingStatus: (videoIndexingStatus) => set({ videoIndexingStatus }),
 
   // --- Upload State Management ---

@@ -7,6 +7,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Users, ChevronLeft, ChevronRight, Pencil, Check, X, Film, Image as ImageIcon } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
+import { ServiceDown } from '@/components/ServiceDown';
 import { fetchClusters, renamePerson } from '@/lib/coveApi';
 import { fetchAllVideoPersons, renameVideoPerson } from '@/lib/videoApi';
 import { toast } from 'sonner';
@@ -16,6 +17,8 @@ const PAGE_SIZE = 200;
 export function PeopleView() {
   const setPersonFilter = useAppStore((s) => s.setPersonFilter);
   const setActiveView   = useAppStore((s) => s.setActiveView);
+
+  const unreachable = useAppStore((s) => s.unreachable);
 
   const [people, setPeople]       = useState([]);
   const [total, setTotal]         = useState(0);        // everyone: all photo clusters + all video people
@@ -58,8 +61,8 @@ export function PeopleView() {
   }, []);
 
   useEffect(() => {
-    loadPage(0);
-  }, [loadPage]);
+    loadPage(0);          // again when a service is back
+  }, [loadPage, unreachable.photos, unreachable.videos]);
 
   const totalPages = Math.max(1, Math.ceil(photoTotal / PAGE_SIZE));
 
@@ -123,6 +126,8 @@ export function PeopleView() {
       </div>
     );
   }
+
+  if (total === 0 && (unreachable.photos || unreachable.videos)) return <ServiceDown />;
 
   if (!loading && total === 0) {
     return (

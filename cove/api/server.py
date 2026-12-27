@@ -25,7 +25,7 @@ if _project_root not in sys.path:
 
 from engines.ai_engine import AIEnginePool
 from engines.face_quality import usable_faces
-from engines.image_io import HEIC_EXTENSIONS, heic_to_jpeg, read_image
+from engines.image_io import HEIC_EXTENSIONS, OTHER_EXTENSIONS, heic_to_jpeg, photo_to_jpeg, read_image
 from engines import person_names
 from engines.photo_grouping import group_faces
 from engines.safe_files import store_upload
@@ -470,8 +470,11 @@ async def rename_person_endpoint(person_id: str, body: RenameRequest):
     pm = PersonManager()
     if person_id not in pm.people:
         raise HTTPException(status_code=404, detail='Person not found')
-    pm.rename_person(person_id, body.name)
-    return {'status': 'ok', 'id': person_id, 'name': body.name}
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail='The name is empty')
+    pm.rename_person(person_id, name)
+    return {'status': 'ok', 'id': person_id, 'name': name}
 
 
 def _rebuild_storage_without(existing: VectorStorage, index_path: str, vector_path: str, paths_to_remove: set):
@@ -625,9 +628,7 @@ def _reconcile_storage_with_disk() -> bool:
                 del pm.people[pid]
                 changed = True
         if changed:
-            os.makedirs(os.path.dirname(pm.db_path), exist_ok=True)
-            with open(pm.db_path, 'w') as f:
-                json.dump(pm.people, f, indent=2)
+            pm.save()
     except Exception as exc:
         logger.warning("Error cleaning people_db.json: %s", exc)
 
@@ -963,8 +964,10 @@ def _check_photo(path):
 
 
 def _store_photo(source, name):
-    if name.lower().endswith(HEIC_EXTENSIONS):
-        with heic_to_jpeg(source) as jpeg:
+    convert = (heic_to_jpeg if name.lower().endswith(HEIC_EXTENSIONS)
+               else photo_to_jpeg if name.lower().endswith(OTHER_EXTENSIONS) else None)
+    if convert:
+        with convert(source) as jpeg:
             return store_upload(jpeg, TEST_IMAGES_DIR, os.path.splitext(name)[0] + '.jpg', check=_check_photo)
     return store_upload(source, TEST_IMAGES_DIR, name, check=_check_photo)
 
@@ -975,7 +978,7 @@ async def upload_images(background_tasks: BackgroundTasks, files: List[UploadFil
     for f in files:
         name = os.path.basename(f.filename or '')
         try:
-            if not name.lower().endswith(IMAGE_EXTENSIONS + HEIC_EXTENSIONS):
+            if not name.lower().endswith(IMAGE_EXTENSIONS + HEIC_EXTENSIONS + OTHER_EXTENSIONS):
                 raise ValueError('not a supported photo type')
             saved.append(await run_in_threadpool(_store_photo, f.file, name))
         except (ValueError, OSError) as exc:

@@ -8,6 +8,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Plus, X, Film, Image as ImageIcon } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
+import { ServiceDown } from '@/components/ServiceDown';
 import { fetchAllImages, describeImport, uploadImages, fetchPersonPhotos } from '@/lib/coveApi';
 import { fetchVideos, uploadVideos, fetchPersonVideos } from '@/lib/videoApi';
 import { PhotoCard } from './PhotoCard';
@@ -65,6 +66,7 @@ export function GalleryView() {
   const setIndexingStatus      = useAppStore((s) => s.setIndexingStatus);
   const setVideoIndexingStatus = useAppStore((s) => s.setVideoIndexingStatus);
 
+  const unreachable = useAppStore((s) => s.unreachable);
   const parentRef    = useRef(null);
   const [gridEl, setGridEl] = useState(null); // state, not a ref: the grid mounts only after the loading/empty states
   const setGridRef = useCallback((node) => { parentRef.current = node; setGridEl(node); }, []);
@@ -260,7 +262,7 @@ export function GalleryView() {
       }
 
       if (videoFiles.length > 0) {
-        await uploadVideos(videoFiles, (info) => {
+        const videoRes = await uploadVideos(videoFiles, (info) => {
           setUploadState({
             progress: info.percent,
             bytesUploaded: info.loaded,
@@ -268,17 +270,21 @@ export function GalleryView() {
             fileName: info.fileName,
           });
         });
-        setVideoIndexingStatus({
-          status: 'processing',
-          current: 1,
-          total: videoFiles.length,
-          message: `AI analyzing ${videoFiles[0]?.name || 'video'} (1/${videoFiles.length})...`,
-        });
+        rejected = [...rejected, ...videoRes.rejected];
+        if (videoRes.count > 0) {
+          setVideoIndexingStatus({
+            status: 'processing',
+            current: 1,
+            total: videoRes.count,
+            message: `AI analyzing ${videoRes.count} video${videoRes.count !== 1 ? 's' : ''}...`,
+          });
+        }
       }
 
       setUploadState({
         isUploading: false,
-        isCompleted: true,
+        isCompleted: rejected.length < files.length,
+        totalFiles: files.length - rejected.length,
         progress: 100,
       });
 
@@ -306,7 +312,7 @@ export function GalleryView() {
             {
               description: 'Photos & Videos',
               accept: {
-                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.heic', '.heif'],
+                'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff', '.heic', '.heif'],
                 'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
               },
             },
@@ -357,6 +363,8 @@ export function GalleryView() {
       </div>
     );
   }
+
+  if (images.length === 0 && videos.length === 0 && (unreachable.photos || unreachable.videos)) return <ServiceDown />;
 
   // Empty state
   if (images.length === 0 && videos.length === 0) {

@@ -17,6 +17,7 @@ import { PhotoModal } from '@/components/features/PhotoModal';
 import { VideoModal } from '@/components/features/VideoModal';
 import { SelectionBar } from '@/components/features/SelectionBar';
 import { UploadProgressModal } from '@/components/features/UploadProgressModal';
+import { ServiceDownBanner } from '@/components/ServiceDown';
 import { NetworkStatus } from '@/components/NetworkStatus';
 
 const views = {
@@ -79,6 +80,7 @@ export function DesktopLayout() {
             {/* Main content */}
             <div className="cove-canvas cove-grain relative flex min-w-0 flex-1 flex-col">
                 <CommandBar />
+                <ServiceDownBanner />
                 
                 {/* Global indexing progress: a slim pill under the top bar while anything is being analysed */}
                 <AnimatePresence>

@@ -6,6 +6,7 @@ import { useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Search, Sparkles, X, Image as ImageIcon, Film } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
+import { ServiceDown } from '@/components/ServiceDown';
 import { searchImages } from '@/lib/coveApi';
 import { searchVideos } from '@/lib/videoApi';
 import { PhotoCard } from './PhotoCard';
@@ -29,6 +30,7 @@ export function SearchView() {
   const selectImage          = useAppStore((s) => s.selectImage);
   const toggleImageSelection = useAppStore((s) => s.toggleImageSelection);
 
+  const unreachable = useAppStore((s) => s.unreachable);
   const [filter, setFilter] = useState('all'); // 'all' | 'photos' | 'videos'
   const [loading, setLoading] = useState(false);
   const timerRef = useRef(null);
@@ -63,7 +65,7 @@ export function SearchView() {
     }, 300);
 
     return () => clearTimeout(timerRef.current);
-  }, [searchQuery, setSearchResults]);
+  }, [searchQuery, setSearchResults, unreachable.photos, unreachable.videos]);          // again when a service is back
 
   const handleSelect = useCallback(
     (id, shiftKey) => {
@@ -97,7 +99,8 @@ export function SearchView() {
 
   const hasResults = searchResults.length > 0;
   const hasQuery   = searchQuery.trim().length > 0;
-  const showEmpty  = hasQuery && !loading && !hasResults;
+  const isDown     = unreachable.photos || unreachable.videos;
+  const showEmpty  = hasQuery && !loading && !hasResults && !isDown;
 
   const filterBtn = (id, label, Icon) => (
     <button
@@ -174,6 +177,8 @@ export function SearchView() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {hasQuery && !loading && !hasResults && isDown && <ServiceDown />}
 
       {/* Empty state */}
       <AnimatePresence>

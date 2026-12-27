@@ -18,10 +18,20 @@ const Index = () => {
     const setImages              = useAppStore((s) => s.setImages);
     const setClusters            = useAppStore((s) => s.setClusters);
 
+    const setUnreachable         = useAppStore((s) => s.setUnreachable);
+
     useEffect(() => {
         let isMounted = true;
         let lastPhotoStatus = null;
         let lastVideoStatus = null;
+
+        // Notes whether a service answers; when it is back, its part of the library is loaded again
+        const noteService = (service, down, reload) => {
+            if (!isMounted) return;
+            const wasDown = useAppStore.getState().unreachable[service];
+            setUnreachable(service, down);
+            if (wasDown && !down) reload();
+        };
 
         const refreshStats = () => getSystemStats().then((stats) => {
             if (isMounted && stats) setSystemStats(stats);
@@ -59,6 +69,7 @@ const Index = () => {
 
             try {
                 const status = await getIndexingStatus();
+                noteService('photos', false, () => { refreshStats(); refreshPhotos(); });
                 if (isMounted && status) {
                     setIndexingStatus(status);
                     photoRunning = Boolean(status.isIndexing || status.status === 'running');
@@ -69,11 +80,12 @@ const Index = () => {
                     lastPhotoStatus = status.status;
                 }
             } catch {
-                // Ignore transient errors
+                noteService('photos', true);
             }
 
             try {
                 const vStatus = await getVideoJobStatus();
+                noteService('videos', false, refreshVideos);
                 if (isMounted && vStatus) {
                     const bulkStatus = vStatus.bulk_index || { status: 'idle' };
                     setVideoIndexingStatus(bulkStatus);
@@ -84,12 +96,13 @@ const Index = () => {
                     lastVideoStatus = bulkStatus.status;
                 }
             } catch {
-                // Ignore transient errors
+                noteService('videos', true);
             }
 
             if (!isMounted) return;
-            // Adaptive backoff: 1.5s while indexing, 10s when idle
-            const nextInterval = (photoRunning || videoRunning) ? 1500 : 10000;
+            // Adaptive backoff: 1.5s while indexing, 3s while a service is down, 10s when idle
+            const { photos, videos } = useAppStore.getState().unreachable;
+            const nextInterval = (photoRunning || videoRunning) ? 1500 : (photos || videos) ? 3000 : 10000;
             scheduleNextPoll(nextInterval);
         };
 
@@ -112,7 +125,7 @@ const Index = () => {
             if (timeoutId) clearTimeout(timeoutId);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
-    }, [setIndexingStatus, setVideoIndexingStatus, setSystemStats, setVideos, setImages, setClusters]);
+    }, [setIndexingStatus, setVideoIndexingStatus, setSystemStats, setVideos, setImages, setClusters, setUnreachable]);
 
     return (
         <ErrorBoundary>

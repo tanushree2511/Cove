@@ -59,8 +59,33 @@ def heic_to_jpeg(source):
         image = read_image(converted)
     if image is None:
         raise ValueError("this HEIC photo could not be converted")
-    data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
+    return _as_jpeg(image)
+
+
+def _as_jpeg(image):
     result = tempfile.SpooledTemporaryFile(max_size=32 << 20)
-    result.write(data)
+    result.write(cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes())
     result.seek(0)
     return result
+
+
+OTHER_EXTENSIONS = (".webp", ".bmp", ".gif", ".tif", ".tiff")
+
+
+def photo_to_jpeg(source):
+    """A WebP, BMP, GIF (its first picture) or TIFF photo as an open JPEG file, the right way up and with transparent
+    parts white. Raises ValueError if it can't be read."""
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(source) as photo:
+            photo = ImageOps.exif_transpose(photo)
+            if photo.mode.startswith(("I", "F")):          # 16-bit or more per pixel: PIL would clip it to white
+                values = np.asarray(photo, dtype=np.float32)
+                scale = 255 / 65535 if photo.mode != "F" else 255 / max(float(values.max()), 1e-9)
+                return _as_jpeg((values * scale).clip(0, 255).astype(np.uint8))
+            photo = photo.convert("RGBA")
+            page = Image.new("RGBA", photo.size, "white")
+            page.alpha_composite(photo)
+            return _as_jpeg(cv2.cvtColor(np.asarray(page.convert("RGB")), cv2.COLOR_RGB2BGR))
+    except (OSError, ValueError, SyntaxError, cv2.error, Image.DecompressionBombError) as exc:
+        raise ValueError("the file is damaged or not a photo") from exc

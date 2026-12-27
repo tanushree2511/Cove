@@ -77,6 +77,22 @@ def is_browser_playable(path: str) -> bool:
     return _video_ok(info) and _audio_ok(info)
 
 
+def has_picture(path: str) -> bool:
+    """True if at least one video frame can be decoded. Sound-only files (also those with cover art), damaged and
+    empty files have none; OpenCV can hang forever on a sound-only file, so it must never get to open one."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return True               # cannot tell
+    try:
+        frame = subprocess.run([exe, '-v', 'error', '-i', path, '-map', '0:V:0', '-frames:v', '1',
+                                '-vf', 'scale=16:16', '-f', 'rawvideo', '-'],
+                               stdin=subprocess.DEVNULL, capture_output=True, creationflags=_NO_WINDOW, timeout=60).stdout
+        return len(frame) > 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning('Could not check %s: %s', path, exc)
+        return False
+
+
 _X264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23']
 _NVENC = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
 

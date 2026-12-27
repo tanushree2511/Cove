@@ -6,6 +6,8 @@ import { useEffect, useMemo, useState, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Film, Plus, Play, Loader2, ExternalLink } from 'lucide-react';
 import { useAppStore } from '@/store/useAppStore';
+import { ServiceDown } from '@/components/ServiceDown';
+import { describeImport } from '@/lib/coveApi';
 import { fetchVideos, uploadVideos } from '@/lib/videoApi';
 import { toast } from 'sonner';
 
@@ -49,6 +51,7 @@ export function VideoView() {
   const setUploadState = useAppStore((s) => s.setUploadState);
 
   const advancedToolsAvailable = useAdvancedToolsAvailable();
+  const unreachable = useAppStore((s) => s.unreachable);
   const [filter, setFilter] = useState('all');
   const [showAllTags, setShowAllTags] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -109,7 +112,7 @@ export function VideoView() {
       });
 
       try {
-        const { count, total } = await uploadVideos(files, (info) => {
+        const { rejected } = await uploadVideos(files, (info) => {
           setUploadState({
             currentFileIndex: info.fileIndex,
             fileName: info.fileName,
@@ -121,12 +124,14 @@ export function VideoView() {
 
         setUploadState({
           isUploading: false,
-          isCompleted: true,
+          isCompleted: rejected.length < files.length,
+          totalFiles: files.length - rejected.length,
           progress: 100,
         });
 
-        if (count > 0) toast.success(`Indexed ${count} of ${total} video${total > 1 ? 's' : ''}`);
-        if (count < total) toast.error(`${total - count} video${total - count > 1 ? 's' : ''} failed to index`);
+        const outcome = describeImport(files.length, rejected);
+        if (outcome.ok) toast.success(outcome.message);
+        else toast.warning(outcome.message);
         await loadVideos();
       } catch (err) {
         setUploadState({
@@ -155,6 +160,8 @@ export function VideoView() {
       </div>
     );
   }
+
+  if (videos.length === 0 && unreachable.videos) return <ServiceDown />;
 
   return (
     <div className="flex h-full flex-col overflow-auto">

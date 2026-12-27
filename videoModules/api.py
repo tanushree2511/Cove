@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from typing import List, Optional, Union
-import shutil, os, sqlite3, json, time, threading, traceback, subprocess
+import hashlib, shutil, os, sqlite3, json, time, threading, traceback, subprocess
 import numpy as np
 
 from core.video_processor import extract_frames, video_duration, pick_evenly
@@ -18,8 +18,8 @@ from engines.safe_files import store_upload
 from core.embedder import generate_video_embedding, encode_text, encode_images_batch, encode_query
 from core.vector_store import add_vector, search_vector
 from core.classifier import classify_video
-from core.transcode import ensure_playable, is_browser_playable, transcode_to_mp4
-from core.database import init_db, add_video, update_video_vectors, get_video_by_index, DB_PATH, link_face_to_person
+from core.transcode import ensure_playable, has_picture, is_browser_playable, transcode_to_mp4
+from core.database import init_db, add_video, update_video_vectors, get_video_by_index, DB_PATH, link_face_to_person, same_file_rows, get_meta, set_meta
 
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -56,6 +56,11 @@ stop_flags = {"bulk_index": False, "clustering": False}
 
 init_db()
 
+UNREADABLE = "unreadable video"
+# Imports, re-indexing, face grouping and deleting each run in their own thread; this keeps them from working on the
+# same videos, faces and models at the same time.
+analysis_lock = threading.RLock()
+
 def rebuild_vector_index():
     try:
         from core.vector_store import INDEX_PATH, DIM
@@ -76,11 +81,24 @@ def rebuild_vector_index():
         logger.warning("Error syncing vector index: %s", e)
 
 def process_single_video(file_path):
+    time.sleep(0.02)              # lets a waiting delete or import go first during a long re-index
+    with analysis_lock:
+        return _process_single_video(file_path)
+
+
+def _process_single_video(file_path):
+    if not os.path.exists(file_path):
+        return "unknown"          # deleted while it was waiting
+    if not has_picture(file_path):
+        logger.warning("No readable picture in %s", file_path)
+        add_video(file_path, UNREADABLE)
+        return UNREADABLE
     logger.info(f"DEBUG: Processing {file_path}")
     frames = extract_frames(file_path)
     if not frames:
         logger.info(f"DEBUG: No frames extracted from {file_path}")
-        return "unknown"
+        add_video(file_path, UNREADABLE)
+        return UNREADABLE
 
     # Save a video cover thumbnail image
     try:
@@ -128,11 +146,6 @@ def video_queue_worker():
                 is_queue_worker_running = False
                 job_progress["bulk_index"]["status"] = "completed"
                 job_progress["bulk_index"]["message"] = f"Finished analyzing {completed_batch_count} video(s)."
-                try:
-                    cluster_res = cluster_all_faces()
-                    logger.info(f"Auto-clustering completed: {cluster_res}")
-                except Exception as e:
-                    logger.warning(f"Auto-clustering error: {e}")
                 break
             file_path = video_queue.pop(0)
 
@@ -154,6 +167,13 @@ def video_queue_worker():
         except Exception as err:
             logger.exception(f"Error processing video {filename}: {err}")
             completed_batch_count += 1
+
+    # Outside the queue lock, so that new imports are not held up meanwhile
+    try:
+        with analysis_lock:
+            logger.info(f"Auto-clustering completed: {cluster_all_faces()}")
+    except Exception as e:
+        logger.warning(f"Auto-clustering error: {e}")
 
 def enqueue_video_processing(file_path: str, batch_total: int = None):
     global is_queue_worker_running, total_batch_count, completed_batch_count
@@ -239,7 +259,8 @@ def reconcile_video_storage_with_disk():
             enqueue_video_processing(vp, batch_total=len(to_enqueue))
     else:
         try:
-            cluster_all_faces()
+            with analysis_lock:
+                cluster_all_faces()
         except Exception as e:
             logger.warning(f"Startup face clustering error: {e}")
 
@@ -294,13 +315,63 @@ app.mount("/faces", StaticFiles(directory=THUMB_DIR), name="faces")
 app.mount("/thumbnails", StaticFiles(directory=VID_THUMB_DIR), name="thumbnails")
 app.mount("/audio", StaticFiles(directory=AUDIO_DIR), name="audio")
 
+class _AlreadyImported(Exception):
+    """The uploaded file is byte for byte the source of a video that is already in the library."""
+
+
+def _import_record(name):
+    stat = os.stat(os.path.join(UPLOAD_DIR, name))
+    return json.dumps([name, stat.st_size, stat.st_mtime_ns])
+
+
+def _import_video(source, filename):
+    """Store an uploaded video in a playable format -> (path, is_new). ValueError if it is not a readable video."""
+    digest = None
+
+    def check(temp):
+        nonlocal digest
+        with open(temp, "rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        # Converted videos no longer look like the uploaded file, so the original's fingerprint is remembered
+        record = get_meta(f"source:{digest}")
+        if record:
+            name = json.loads(record)[0]
+            if os.path.exists(os.path.join(UPLOAD_DIR, name)) and _import_record(name) == record:
+                raise _AlreadyImported(name)
+        if os.path.getsize(temp) == 0:
+            raise ValueError("the file is empty")
+        if not has_picture(temp):
+            raise ValueError("the file is damaged or has no picture")
+
+    try:
+        # Thumbnails and converted copies are named after the file, so the name must be unique without its extension too
+        name = store_upload(source, UPLOAD_DIR, filename, unique_stem=True, check=check)
+    except _AlreadyImported as known:
+        return os.path.join(UPLOAD_DIR, str(known)), False
+    # Browsers can't play AVI/Xvid, HEVC, MKV...: store an H.264 MP4 instead (no-op for files that already play)
+    path = ensure_playable(os.path.join(UPLOAD_DIR, name))
+    set_meta(f"source:{digest}", _import_record(os.path.basename(path)))
+    return path, True
+
+
+def _stored_video(path):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = next(iter(same_file_rows(conn.cursor(), path)), None)
+        return row and conn.execute("SELECT id, label, embedding IS NOT NULL FROM videos WHERE id = ?", (row[0],)).fetchone()
+    finally:
+        conn.close()
+
+
 @app.post("/index-video")
 async def index_video(file: UploadFile = File(...), batch_total: Optional[int] = Form(None)):
-    # Thumbnails and converted copies are named after the file, so the name must be unique without its extension too
-    name = await run_in_threadpool(store_upload, file.file, UPLOAD_DIR, file.filename, unique_stem=True)
-    file_path = os.path.join(UPLOAD_DIR, name)
-    # Browsers can't play AVI/Xvid, HEVC, MKV...: store an H.264 MP4 instead (no-op for files that already play)
-    file_path = await run_in_threadpool(ensure_playable, file_path)
+    try:
+        file_path, is_new = await run_in_threadpool(_import_video, file.file, file.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    stored = None if is_new else _stored_video(file_path)
+    if stored and stored[2]:
+        return {"message": "Already in the library", "video_id": stored[0], "path": file_path, "label": stored[1]}
     # Register video immediately so it is playable in the Library right away
     video_id = add_video(file_path, "Processing AI tags...")
     enqueue_video_processing(file_path, batch_total=batch_total)
@@ -507,7 +578,8 @@ async def run_clustering(background_tasks: BackgroundTasks):
             sync_thread = threading.Thread(target=progress_sync, daemon=True)
             sync_thread.start()
             
-            res = cluster_all_faces()
+            with analysis_lock:
+                res = cluster_all_faces()
             
             job_progress["clustering"] = {
                 "status": "completed",
@@ -660,10 +732,12 @@ async def extract_audio_task(video_path: str):
         import imageio_ffmpeg
         import subprocess
         
-        filename = os.path.basename(video_path)
+        filename = os.path.basename(video_path.replace("\\", "/"))
         audio_filename = f"{os.path.splitext(filename)[0]}.mp3"
         audio_path = os.path.normpath(os.path.join(AUDIO_DIR, audio_filename))
-        video_path = os.path.normpath(video_path)
+        video_path = os.path.join(UPLOAD_DIR, filename)          # only videos of the library
+        if not os.path.isfile(video_path):
+            return {"error": "This video is not in the library."}
         
         if not os.path.exists(audio_path):
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -722,6 +796,11 @@ class DeleteVideosRequest(BaseModel):
 
 
 def _perform_video_deletion(cursor, conn, target_ids=None, target_paths=None):
+    with analysis_lock:           # never while a video is being analysed: Windows can't delete a file that is open
+        return _delete_videos(cursor, conn, target_ids, target_paths)
+
+
+def _delete_videos(cursor, conn, target_ids=None, target_paths=None):
     """Clean up files, thumbnails, faces, and SQLite rows for video IDs and/or paths."""
     video_rows = []
     
@@ -744,8 +823,7 @@ def _perform_video_deletion(cursor, conn, target_ids=None, target_paths=None):
     if extra_paths:
         for p in extra_paths:
             fn = os.path.basename(p)
-            cursor.execute("SELECT id, path FROM videos WHERE path = ? OR path = ? OR path LIKE ?", (p, f"uploaded_videos/{fn}", f"%{fn}"))
-            video_rows.extend(cursor.fetchall())
+            video_rows.extend(same_file_rows(cursor, p))
 
     # Build unique mapping of id -> path
     unique_videos = {r[0]: r[1] for r in video_rows}
@@ -753,7 +831,7 @@ def _perform_video_deletion(cursor, conn, target_ids=None, target_paths=None):
     # Also clean unindexed physical files from disk if given in paths
     for p in extra_paths:
         fn = os.path.basename(p)
-        for candidate in [p, os.path.join(UPLOAD_DIR, fn), os.path.join("/app/videoModules/uploaded_videos", fn)]:
+        for candidate in [os.path.join(UPLOAD_DIR, fn), os.path.join("/app/videoModules/uploaded_videos", fn)]:
             if os.path.exists(candidate):
                 try:
                     os.remove(candidate)
@@ -781,7 +859,9 @@ def _perform_video_deletion(cursor, conn, target_ids=None, target_paths=None):
     # 2. Delete physical video files
     for vid_id, path in unique_videos.items():
         fn = os.path.basename(path)
-        for candidate in [path, os.path.join(UPLOAD_DIR, fn), os.path.join("/app/videoModules/uploaded_videos", fn)]:
+        stem = os.path.splitext(fn)[0]          # the cover and extracted sound would otherwise turn up on a later video
+        for candidate in [os.path.join(UPLOAD_DIR, fn), os.path.join("/app/videoModules/uploaded_videos", fn),
+                          os.path.join(VID_THUMB_DIR, f"{stem}.jpg"), os.path.join(AUDIO_DIR, f"{stem}.mp3")]:
             if candidate and os.path.exists(candidate):
                 try:
                     os.remove(candidate)
@@ -819,7 +899,7 @@ def _perform_video_deletion(cursor, conn, target_ids=None, target_paths=None):
 
 
 @app.post("/videos/delete")
-async def delete_videos_endpoint(payload: DeleteVideosRequest):
+def delete_videos_endpoint(payload: DeleteVideosRequest):
     """Delete selected videos by ID or path."""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
@@ -829,7 +909,7 @@ async def delete_videos_endpoint(payload: DeleteVideosRequest):
 
 
 @app.delete("/videos/{video_id}")
-async def delete_single_video_endpoint(video_id: str):
+def delete_single_video_endpoint(video_id: str):
     """Delete a single video by its database ID or path."""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
@@ -843,7 +923,7 @@ async def delete_single_video_endpoint(video_id: str):
 
 # --- DELETE VIDEOS BY TIME ---
 @app.delete("/videos/delete-by-time")
-async def delete_videos_by_time(hours: float = Query(...)):
+def delete_videos_by_time(hours: float = Query(...)):
     """Delete videos uploaded within the last <hours> hours.
     Also removes associated faces and video files from disk.
     Returns the number of videos deleted.
@@ -892,7 +972,7 @@ async def delete_all_videos():
     cursor.execute("DELETE FROM sqlite_sequence WHERE name IN ('videos', 'persons', 'faces')")
     
     # Also clear out the physical thumbnail and audio files
-    for d in [THUMB_DIR, AUDIO_DIR]:
+    for d in [THUMB_DIR, VID_THUMB_DIR, AUDIO_DIR]:
         if os.path.exists(d):
             for f in os.listdir(d):
                 try:
@@ -935,8 +1015,14 @@ async def get_face_gallery():
 
 @app.post("/name-person/{p_id}")
 async def name_person(p_id: int, name: str = Query(...)):
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="The name is empty")
     conn = sqlite3.connect(DB_PATH); cursor = conn.cursor(); cursor.execute("UPDATE persons SET name = ? WHERE id = ?", (name, p_id))
-    conn.commit(); conn.close(); return {"status": "success"}
+    found = cursor.rowcount; conn.commit(); conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Person not found")
+    return {"status": "success"}
 
 @app.get("/person-videos/{p_id}")
 async def get_person_videos(p_id: int):

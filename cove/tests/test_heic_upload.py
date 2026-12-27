@@ -37,3 +37,28 @@ def test_damaged_heic_is_refused(upload, tmp_path, data):
     result = upload("broken.heic", data)
     assert result["saved"] == [] and result["rejected"][0]["name"] == "broken.heic"
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("kind", ["WEBP", "BMP", "GIF", "TIFF"])
+def test_other_photo_formats_are_stored_as_jpeg(upload, tmp_path, kind):
+    from PIL import Image
+    photo = Image.new("RGB", (80, 40), (200, 30, 30))
+    photo.paste((30, 30, 200), (40, 0, 80, 40))
+    data = io.BytesIO()
+    photo.save(data, kind)
+    name = f"pic.{kind.lower()}"
+    assert upload(name, data.getvalue())["saved"] == ["pic.jpg"]
+    image = cv2.imread(str(tmp_path / "pic.jpg"))
+    assert image.shape == (40, 80, 3) and image[20, 20, 2] > 150 and image[20, 60, 0] > 150
+    assert upload(name, b"not a photo")["rejected"]
+
+
+def test_transparent_and_16_bit_photos(upload, tmp_path):
+    from PIL import Image
+    data = io.BytesIO()
+    Image.new("RGBA", (20, 20), (0, 0, 0, 0)).save(data, "WEBP", lossless=True)
+    upload("clear.webp", data.getvalue())
+    assert cv2.imread(str(tmp_path / "clear.jpg")).min() > 250
+    for name, photo in {"grey": np.full((20, 20), 32768, "uint16"), "colour": np.full((20, 20, 3), 32768, "uint16")}.items():
+        assert upload(f"{name}.tif", cv2.imencode(".tif", photo)[1].tobytes())["saved"] == [f"{name}.jpg"]
+        assert abs(int(cv2.imread(str(tmp_path / f"{name}.jpg"))[10, 10, 0]) - 128) < 4

@@ -26,6 +26,9 @@ export function PhotoModal() {
   const images       = activeMediaModal?.list ?? library;   // what the arrows go through
   const currentIndex = images.findIndex((img) => img.id === photo?.id);
 
+  // Search results carry no date; the library knows it
+  const date = photo?.date ?? library.find((img) => img.path === photo?.path)?.date;
+
   // Reset confirm state whenever the viewed photo changes
   useEffect(() => {
     setConfirmDelete(false);
@@ -189,7 +192,7 @@ export function PhotoModal() {
               {/* Properties */}
               <div className="space-y-4 text-[12px]">
                 <MetaRow icon={<Calendar size={15} className="text-muted-foreground mt-0.5" />}>
-                  <p className="font-medium text-foreground">{photo.date || 'Unknown Date'}</p>
+                  <p className="font-medium text-foreground">{date || 'Unknown Date'}</p>
                   <p className="text-[10px] text-muted-foreground">Captured date</p>
                 </MetaRow>
 

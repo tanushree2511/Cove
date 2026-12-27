@@ -72,6 +72,12 @@ def init_db():
     conn.close()
     deduplicate_videos()
 
+def same_file_rows(cursor, path):
+    """(id, path) of the videos stored under the same file name. The whole name must match: "1.mp4" is not "clip1.mp4"."""
+    name = lambda p: os.path.basename(p.replace("\\", "/")).lower()
+    cursor.execute("SELECT id, path FROM videos ORDER BY id")
+    return [row for row in cursor.fetchall() if name(row[1]) == name(path)]
+
 def get_meta(key, default=None):
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -120,9 +126,7 @@ def add_video(path, label, embedding=None, frame_embeddings=None):
     """
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    fn = os.path.basename(path)
-    cursor.execute("SELECT id FROM videos WHERE path = ? OR path = ? OR path LIKE ?", (path, f"uploaded_videos/{fn}", f"%{fn}"))
-    row = cursor.fetchone()
+    row = next(iter(same_file_rows(cursor, path)), None)
 
     emb_json = json.dumps(embedding.tolist()) if embedding is not None else None
     frames_blob = None

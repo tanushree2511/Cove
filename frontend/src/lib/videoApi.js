@@ -75,6 +75,7 @@ export async function uploadVideos(fileList, onProgress) {
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
   const loadedPerFile = new Array(files.length).fill(0);
   let succeeded = 0;
+  const rejected = [];
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -116,11 +117,21 @@ export async function uploadVideos(fileList, onProgress) {
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
           succeeded++;
+        } else {
+          let reason = 'could not be imported';
+          try {
+            const { detail } = JSON.parse(xhr.responseText);
+            if (typeof detail === 'string') reason = detail;
+          } catch {
+            // no explanation from the server
+          }
+          rejected.push({ name: file.name, reason });
         }
         loadedPerFile[i] = file.size;
         resolve();
       };
       xhr.onerror = () => {
+        rejected.push({ name: file.name, reason: 'Cove did not answer' });
         loadedPerFile[i] = file.size;
         resolve();
       };
@@ -139,7 +150,7 @@ export async function uploadVideos(fileList, onProgress) {
     });
   }
 
-  return { count: succeeded, total: files.length };
+  return { count: succeeded, total: files.length, rejected };
 }
 
 /** Fetch all recognized persons across videos */

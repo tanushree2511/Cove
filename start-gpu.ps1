@@ -118,6 +118,7 @@ try {
     $env:COVE_USER_DATA = Join-Path $env:APPDATA 'Cove'
     $env:COVE_USE_GPU   = '1'
     $env:PYTHONUTF8     = '1'
+    $env:PYTHONFAULTHANDLER = '1'      # a crash of a native library leaves a trace in .logs
     Remove-Item Env:COVE_FORCE_CPU -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $logs, $env:COVE_MODEL_DIR, $env:COVE_USER_DATA | Out-Null
 
